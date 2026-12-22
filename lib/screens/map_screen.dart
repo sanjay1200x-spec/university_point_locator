@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -18,6 +19,7 @@ import 'package:university_point_locator/services/offline_cache.dart';
 import 'package:university_point_locator/services/my_stop_store.dart';
 import 'package:university_point_locator/navigation/route_follower.dart';
 import 'package:university_point_locator/navigation/route_step.dart';
+import 'package:university_point_locator/utils/bus_glide.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:share_plus/share_plus.dart';
@@ -41,7 +43,7 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => _MapScreenState();
 }
 
-class _MapScreenState extends State<MapScreen> {
+class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   final SupabaseService _service = SupabaseService();
 
   /// Programmatic access to the map. Unlike Google Maps there is no
@@ -137,6 +139,22 @@ class _MapScreenState extends State<MapScreen> {
   /// Issue ids the student closed from the banner this session. A new
   /// report's id is not in the set, so it re-arms the banner by itself.
   final Set<int> _dismissedIssueIds = {};
+
+  /// Per-bus glide state between GPS fixes — the animated bus marker.
+  /// Entries are created/restored in _glideFor and pruned in
+  /// _updateBusMarkers when a bus leaves the feed.
+  final Map<int, BusGlide> _busGlides = {};
+
+  /// The pose each marker is actually RENDERING (glide-aware), so the
+  /// follow camera tracks the icon on screen, not the raw fix it is
+  /// gliding toward — otherwise the camera jumps ahead and the bus
+  /// visibly chases the frame.
+  final Map<int, LatLng> _renderedBusPoints = {};
+
+  /// Runs only while a glide is in flight (self-stops when all hops
+  /// land); ~30 fps frame throttle lives in _onGlideTick.
+  Ticker? _glideTicker;
+  DateTime _lastGlideTick = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// Location-help dialog shown at most once per session.
   bool _locationHelpShown = false;
@@ -260,6 +278,10 @@ class _MapScreenState extends State<MapScreen> {
     if (issueChannel != null) {
       unawaited(Supabase.instance.client.removeChannel(issueChannel));
     }
+    // A running glide ticker would outlive the State and tick into a
+    // disposed context; dispose stops it (and forbids further start()).
+    _glideTicker?.dispose();
+    _glideTicker = null;
     // NotificationService is a singleton that outlives this screen; leaving
     // the callback registered would let a later notification tap call
     // _mapController.move() on an already-disposed controller.
@@ -1318,8 +1340,10 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   void _updateBusMarkers() {
+    final now = DateTime.now();
     setState(() {
       _busMarkers.clear();
+      _renderedBusPoints.clear();
 
       for (var i = 0; i < _busLocations.length; i++) {
         final loc = _busLocations[i];
@@ -1348,11 +1372,21 @@ class _MapScreenState extends State<MapScreen> {
         // bus left the route" even when it is exactly where it should be.
         // The snap only ever moves the DRAWN marker - distances, ETAs and
         // arrival logic keep using the raw fix.
-        final markerPoint = snapToRoute(
+        final target = snapToRoute(
           LatLng(loc.latitude, loc.longitude),
           _routePoints,
           _busSnapDistance,
         );
+
+        // Animated pose: a genuinely new fix starts a short eased hop from
+        // wherever the marker currently IS (so consecutive hops chain into
+        // continuous motion while driving); the same coordinates keep their
+        // state - heartbeat rows arrive with a fresh timestamp but the bus
+        // has not moved, and must not restart a glide.
+        final glide = _glideFor(loc.busId, target, loc.heading, now);
+        final markerPoint = glide.pointAt(now);
+        final heading = glide.headingAt(now);
+        _renderedBusPoints[loc.busId] = markerPoint;
 
         _busMarkers.add(
           Marker(
@@ -1368,7 +1402,7 @@ class _MapScreenState extends State<MapScreen> {
                     'Speed: ${loc.speed.toStringAsFixed(0)} km/h • '
                     'Next stop: ${_getNextStopName(loc.nextStopIndex)}',
                 child: Transform.rotate(
-                  angle: loc.heading * math.pi / 180,
+                  angle: heading * math.pi / 180,
                   child: Icon(
                     Icons.directions_bus,
                     color: markerColor,
@@ -1380,7 +1414,21 @@ class _MapScreenState extends State<MapScreen> {
           ),
         );
       }
+
+      // A bus that left the feed (aged out, trip ended) must not hold glide
+      // state or keep the ticker running for an invisible marker.
+      _busGlides.removeWhere(
+        (busId, _) => !_renderedBusPoints.containsKey(busId),
+      );
     });
+
+    // The ticker exists only while a hop is in flight; idle costs nothing.
+    final animating = _busGlides.values.any((glide) => !glide.isDone(now));
+    if (animating) {
+      _ensureGlideTicker();
+    } else {
+      _glideTicker?.stop();
+    }
 
     // Follow the route's bus if enabled - but never while guiding, where the
     // camera belongs to the user, not the bus.
@@ -1401,12 +1449,17 @@ class _MapScreenState extends State<MapScreen> {
 
       // Throttled: alternating updates from two buses, or a fix every few
       // seconds, used to teleport/fight the camera. Only a genuinely new
-      // position moves it, at most twice a second.
-      final point = snapToRoute(
-        LatLng(target.latitude, target.longitude),
-        _routePoints,
-        _busSnapDistance,
-      );
+      // position moves it, at most twice a second. The point is the GLIDE
+      // pose (falls back to a fresh snap before the first render), so the
+      // camera steps with the icon instead of jumping to the final fix and
+      // making the bus chase the frame.
+      final point =
+          _renderedBusPoints[target.busId] ??
+          snapToRoute(
+            LatLng(target.latitude, target.longitude),
+            _routePoints,
+            _busSnapDistance,
+          );
       final moved =
           _lastFollowPoint == null ||
           distanceMeters(point, _lastFollowPoint!) > 15;
@@ -1421,6 +1474,75 @@ class _MapScreenState extends State<MapScreen> {
         );
       }
     }
+  }
+
+  /// Glide state for [busId] at [now]:
+  ///
+  /// - first sighting -> rest AT the fix (a marker must appear where the
+  ///   bus is, never fly in from somewhere);
+  /// - same coordinates as the current hop's target -> keep the state
+  ///   (heartbeat rows repeat the position with a fresh timestamp);
+  /// - a genuinely new fix -> start a hop from the marker's CURRENT
+  ///   rendered position, so consecutive fixes chain into continuous
+  ///   motion while driving instead of teleporting every 10 metres;
+  /// - a hop over 600 m -> rest instead: that is a feed gap or a
+  ///   reposition, and gliding would fly the bus across half the route.
+  BusGlide _glideFor(int busId, LatLng target, double heading, DateTime now) {
+    final existing = _busGlides[busId];
+    if (existing == null) {
+      final rest = BusGlide.atRest(target, heading, now);
+      _busGlides[busId] = rest;
+      return rest;
+    }
+    if (existing.to == target) return existing;
+
+    final from = existing.pointAt(now);
+    final dist = distanceMeters(from, target);
+    if (dist > 600) {
+      final rest = BusGlide.atRest(target, heading, now);
+      _busGlides[busId] = rest;
+      return rest;
+    }
+
+    // Hop length scales with distance at ~14 m/s apparent speed, clamped
+    // so a 10 m fix still reads as motion but never as floating.
+    final glideMs = (dist / 14 * 1000).clamp(450.0, 1400.0).round();
+    final glide = BusGlide(
+      from: from,
+      to: target,
+      headingFrom: existing.headingAt(now),
+      headingTo: heading,
+      startedAt: now,
+      duration: Duration(milliseconds: glideMs),
+    );
+    _busGlides[busId] = glide;
+    return glide;
+  }
+
+  /// Starts the glide ticker once; a stopped ticker is restarted instead
+  /// of recreated (createTicker may only be called while mounted anyway).
+  void _ensureGlideTicker() {
+    final ticker = _glideTicker;
+    if (ticker != null) {
+      if (ticker.isActive) return;
+      ticker.start();
+      return;
+    }
+    _glideTicker = createTicker(_onGlideTick)..start();
+  }
+
+  /// Re-renders markers at ~30 fps while a hop is in flight. The last
+  /// frame of every hop is handled by _updateBusMarkers itself: it sees
+  /// all glides done and stops the ticker.
+  void _onGlideTick(Duration _) {
+    if (!mounted) {
+      _glideTicker?.stop();
+      return;
+    }
+    final now = DateTime.now();
+    if (now.difference(_lastGlideTick).inMilliseconds < 33) return;
+    _lastGlideTick = now;
+    _updateBusMarkers();
   }
 
   /// Deterministic bus to follow: the one closest to the first pickup point
