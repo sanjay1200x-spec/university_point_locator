@@ -113,6 +113,17 @@ class _UniversityListScreenState extends State<UniversityListScreen> {
   }
 
   Future<void> _clearMyStop() async {
+    final my = _myStop;
+    // Disarm the server-side arrival alert this stop armed when it was
+    // saved - otherwise the student keeps getting notifications for a stop
+    // they just removed. Best-effort: the local card clears regardless.
+    if (my != null) {
+      try {
+        await _service.unsubscribeFromStopNotifications(my.stopId);
+      } catch (e) {
+        debugPrint('[universities] stop alert disarm failed: $e');
+      }
+    }
     await MyStopStore.instance.clear();
     if (!mounted) return;
     setState(() => _myStop = null);

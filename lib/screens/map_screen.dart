@@ -558,6 +558,13 @@ class _MapScreenState extends State<MapScreen>
         debugPrint('[map] issue notification tapped (issue $issueId)');
         return;
       }
+      // {"live_bus": id}: the bus-started announcement - the map is where the
+      // marker is, nothing to center on.
+      final liveBusId = data['live_bus'];
+      if (liveBusId != null) {
+        debugPrint('[map] bus-live notification tapped (bus $liveBusId)');
+        return;
+      }
       debugPrint('[map] notification payload not matched: $data');
     };
     NotificationService().onNotificationOpened = _notificationHandler;
@@ -1434,6 +1441,58 @@ class _MapScreenState extends State<MapScreen>
     });
   }
 
+  /// Bus ids already announced as "live on your route" this session. Cleared
+  /// per bus when it leaves the feed, so a bus that comes back after a gap is
+  /// announced again; the FIRST load only fills it (no spam on open).
+  final Set<int> _announcedLiveBusIds = {};
+
+  /// False until the first position batch is processed: the first load is
+  /// the baseline, not news.
+  bool _firstBusUpdateSeen = false;
+
+  /// Announces buses whose first FRESH fix just arrived (the driver started
+  /// a trip / came back online). In-app only: the tray notification rides
+  /// the student's existing per-stop alert preference, and the snackbar
+  /// always shows - a bus appearing on the map must not be silent.
+  void _announceLiveBuses() {
+    final liveIds = _busLocations.map((loc) => loc.busId).toSet();
+    // A bus that left the feed can be announced again if it returns.
+    _announcedLiveBusIds.removeWhere((id) => !liveIds.contains(id));
+    final fresh = liveIds.difference(_announcedLiveBusIds);
+    if (!_firstBusUpdateSeen) {
+      _announcedLiveBusIds.addAll(fresh);
+      _firstBusUpdateSeen = true;
+      return;
+    }
+    _announcedLiveBusIds.addAll(fresh);
+    for (final busId in fresh) {
+      final bus = _buses.where((b) => b.id == busId).firstOrNull;
+      final label = (bus == null || bus.busNumber.isEmpty)
+          ? 'A bus is now live on your route'
+          : 'Bus ${bus.busNumber} is now live on your route';
+      debugPrint('[map] bus $busId came online - announcing');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚌 $label'),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
+      // Tray copy only when the student wants alerts on this route (any
+      // stop toggle armed) - otherwise the snackbar above is the notice.
+      if (_notificationsEnabled.values.any((on) => on)) {
+        unawaited(
+          NotificationService().showBusLiveNotification(
+            busId: busId,
+            busNumber: bus?.busNumber ?? '',
+          ),
+        );
+      }
+    }
+  }
+
   void _updateBusMarkers() {
     final now = DateTime.now();
     setState(() {
@@ -1516,6 +1575,10 @@ class _MapScreenState extends State<MapScreen>
         (busId, _) => !_renderedBusPoints.containsKey(busId),
       );
     });
+
+    // Outside setState: announcing shows a snackbar (a side effect that does
+    // not belong inside a build-triggering update).
+    _announceLiveBuses();
 
     // The ticker exists only while a hop is in flight; idle costs nothing.
     final animating = _busGlides.values.any((glide) => !glide.isDone(now));

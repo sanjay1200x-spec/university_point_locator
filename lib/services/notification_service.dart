@@ -263,6 +263,54 @@ class NotificationService {
     }
   }
 
+  /// Stable notification id for a bus-live announcement: one slot per bus
+  /// (a later announcement for the same bus replaces the old one), clear of
+  /// the arrival scheme (< ~7 000 000) and the issue base (7 000 000+).
+  static int busLiveNotificationId(int busId) => 8000000 + busId;
+
+  /// "The bus just started on your route" - fires when a bus's FIRST fresh
+  /// position lands while the student has the map open. This is the
+  /// in-app half of the driver's Start Trip reaching students: real
+  /// background push (app closed) needs FCM/OneSignal plus a server-side
+  /// trigger on trips INSERT, which this project does not have yet.
+  Future<void> showBusLiveNotification({
+    required int busId,
+    required String busNumber,
+  }) async {
+    if (!_supportedPlatform) return;
+    final hasBus = busNumber.isNotEmpty;
+    final androidDetails = AndroidNotificationDetails(
+      'bus_live_alerts',
+      'Bus Started Alerts',
+      channelDescription: 'A bus started sharing its live position',
+      importance: Importance.high,
+      priority: Priority.high,
+      playSound: true,
+      icon: '@mipmap/ic_launcher',
+    );
+    const iosDetails = DarwinNotificationDetails();
+    final details = NotificationDetails(
+      android: androidDetails,
+      iOS: iosDetails,
+    );
+
+    try {
+      await _plugin.show(
+        busLiveNotificationId(busId),
+        '🚌 Bus is live on your route',
+        hasBus
+            ? 'Bus $busNumber started sharing its position - open the map '
+                'to see where it is.'
+            : 'A bus started sharing its position - open the map to see '
+                'where it is.',
+        details,
+        payload: '{"live_bus":$busId}',
+      );
+    } catch (e) {
+      debugPrint('[notif] bus-live show failed: $e');
+    }
+  }
+
   Future<void> showSOSNotification() async {
     // Same platform guard as ensurePermission/showBusArrivalNotification:
     // the unawaited calls from map_screen/driver_dashboard would otherwise
