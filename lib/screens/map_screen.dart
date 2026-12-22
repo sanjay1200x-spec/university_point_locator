@@ -43,7 +43,8 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => _MapScreenState();
 }
 
-class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
+class _MapScreenState extends State<MapScreen>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final SupabaseService _service = SupabaseService();
 
   /// Programmatic access to the map. Unlike Google Maps there is no
@@ -55,6 +56,23 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   /// rendered at least once. [MapOptions.onMapReady] sets this flag, and every
   /// camera call is gated on it.
   bool _mapReady = false;
+
+  /// Camera focus that arrived before the map rendered (a notification tap on
+  /// a cold start lands here while [_mapReady] is still false). Applied in
+  /// onMapReady - dropping it was the old behaviour and the tap looked dead.
+  LatLng? _pendingFocus;
+
+  /// The callback THIS screen registered on the NotificationService singleton.
+  /// dispose() clears the service slot only when it still holds this exact
+  /// function: with two MapScreens stacked (university list -> route), the
+  /// one disposing underneath used to null the callback the screen on top
+  /// had just installed, killing its notification taps.
+  void Function(Map<String, dynamic>)? _notificationHandler;
+
+  /// Stop ids whose alert state could not be read this session (the query
+  /// failed). The toggles keep their last known values, and the 30 s timer
+  /// retries the read instead of leaving arrival alerts dead until restart.
+  bool _stopNotificationsUnknown = false;
 
   StreamSubscription? _busSubscription;
 
@@ -248,6 +266,10 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    // Resume re-checks location: a student sent to Settings from the
+    // permission dialog came back to a dead screen - the stream was never
+    // re-opened and the blue dot stayed missing until an app restart.
+    WidgetsBinding.instance.addObserver(this);
     _requestLocationPermissions();
     _setupPickupMarkers();
     _setupRoutePolyline();
@@ -264,11 +286,29 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       // this read is what catches a dropped socket, an INSERT missed while
       // the app was suspended, or an admin resolve that arrived offline.
       unawaited(_refreshBusIssues());
+      // Retry a stop-alert read that failed at load - until it succeeds the
+      // arrival alerts have no armed-stop state to act on.
+      if (_stopNotificationsUnknown) unawaited(_reloadStopNotifications());
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    // Re-run the whole permission path on resume: granted-now starts the
+    // stream, still-denied shows the help dialog at most once. Cheap when
+    // the stream is already healthy (_startMyLocationStream is guarded).
+    _requestLocationPermissions();
+    // A stop-alert read that failed at load time is retried here too -
+    // the student is probably returning from the settings screen.
+    if (_stopNotificationsUnknown) {
+      unawaited(_reloadStopNotifications());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _myPositionSubscription?.cancel();
     _busSubscription?.cancel();
     _busFeedRestart?.cancel();
@@ -284,8 +324,14 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     _glideTicker = null;
     // NotificationService is a singleton that outlives this screen; leaving
     // the callback registered would let a later notification tap call
-    // _mapController.move() on an already-disposed controller.
-    NotificationService().onNotificationOpened = null;
+    // _mapController.move() on an already-disposed controller. Only clear OUR
+    // registration: a MapScreen stacked on top may have installed its own.
+    if (identical(
+      NotificationService().onNotificationOpened,
+      _notificationHandler,
+    )) {
+      NotificationService().onNotificationOpened = null;
+    }
     // FlutterMap is our child, so it has already disposed itself by the time
     // this runs. We own the controller, so we must dispose it ourselves.
     _mapController.dispose();
@@ -482,20 +528,39 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       distance <= 25 ? 2 : (distance <= 80 ? 1 : 0);
 
   void _setupNotificationHandler() {
-    NotificationService().onNotificationOpened = (data) {
+    _notificationHandler = (data) {
       // dispose() clears this callback; the guard covers a tap that was
       // already in flight while the screen was being removed.
       if (!mounted) return;
       final stopId = data['stop_id'];
       if (stopId != null) {
+        // The payload carries the route the stop belongs to: centering on a
+        // stop id from ANOTHER route's map would move the camera to a stop
+        // this screen does not even draw. Ends.
+        // No route_id in the payload (older notification still in the tray):
+        // match the stop against this route's list below instead.
+        final routeId = data['route_id'];
+        if (routeId != null && routeId != widget.route.id) return;
         final stop = widget.pickupPoints
             .where((p) => p.id == stopId)
             .firstOrNull;
         if (stop != null) {
           _centerOnStop(stop);
+          return;
         }
       }
+      // An issue notification carries {"issue_id": ...}: the map IS the
+      // destination (the banner already lists active issues), so a tap just
+      // brings the map forward - nothing to center on. Logged so a future
+      // payload shape is not silently swallowed again.
+      final issueId = data['issue_id'];
+      if (issueId != null) {
+        debugPrint('[map] issue notification tapped (issue $issueId)');
+        return;
+      }
+      debugPrint('[map] notification payload not matched: $data');
     };
+    NotificationService().onNotificationOpened = _notificationHandler;
   }
 
   void _setupPickupMarkers() {
@@ -1151,7 +1216,6 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       final activeStopIds = widget.pickupPoints.isNotEmpty
           ? await preferencesFuture
           : null;
-
       if (!mounted) return;
       // Route filter + TTL applied HERE too (this path used to assign the
       // raw list): the poll and stream paths both collapse, and skipping it
@@ -1180,6 +1244,12 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
           for (final point in widget.pickupPoints) {
             _notificationsEnabled[point.id] = activeStopIds.contains(point.id);
           }
+          _stopNotificationsUnknown = false;
+        } else if (widget.pickupPoints.isNotEmpty) {
+          // One failed read must not disable every arrival alert for the
+          // whole session: the toggles keep their values, the flag makes
+          // the 30 s timer retry (_reloadStopNotifications).
+          _stopNotificationsUnknown = true;
         }
       });
 
@@ -1209,6 +1279,9 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
 
       _updateBusMarkers();
       _updateETAInfo();
+      // First positions of the session: a bus already within the arrival
+      // window must alert now, not only on the next realtime tick.
+      _checkNotifications();
     } catch (e) {
       if (!mounted) return;
       // Raw PostgREST/SQL text never goes on screen (it leaks schema);
@@ -1257,6 +1330,28 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             'Could not load live bus data. Check your connection and try again.';
         _isLoading = false;
       });
+    }
+  }
+
+  /// Re-reads the armed stop alerts after a failed initial read (H4). The
+  /// toggles are what _checkNotifications consults, so a single failed query
+  /// at load used to mean NO arrival alert for the rest of the session.
+  Future<void> _reloadStopNotifications() async {
+    if (!mounted || widget.pickupPoints.isEmpty) return;
+    try {
+      final ids = await _service.getActiveStopNotifications(
+        widget.pickupPoints.map((p) => p.id).toList(),
+      );
+      if (!mounted) return;
+      setState(() {
+        for (final point in widget.pickupPoints) {
+          _notificationsEnabled[point.id] = ids.contains(point.id);
+        }
+        _stopNotificationsUnknown = false;
+      });
+    } catch (e) {
+      // Still failing: the next 30 s tick tries again.
+      debugPrint('[map] stop notification re-read failed: $e');
     }
   }
 
@@ -1724,6 +1819,10 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       );
       if (!mounted) return;
       final collapsed = _collapseBusRows(locations);
+      // A successful poll means connectivity is back: leave offline mode
+      // EVEN when the rows did not change - the old early return below kept
+      // the offline banner (and its stale ETAs) up until a bus moved.
+      final wasOffline = _offlineMode;
       final unchanged =
           collapsed.length == _busLocations.length &&
           collapsed.every(
@@ -1731,7 +1830,20 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
               (cur) => cur.busId == loc.busId && cur.timestamp == loc.timestamp,
             ),
           );
-      if (unchanged) return;
+      if (unchanged) {
+        if (wasOffline) {
+          setState(() {
+            _offlineMode = false;
+            _offlineSnapshotAt = null;
+          });
+          _updateETAInfo();
+        }
+        // Arrivals can still newly qualify on an unchanged position (the
+        // 10-minute per-stop cooldown expires), so check here too - this
+        // used to be skipped and a parked bus never re-alerted.
+        _checkNotifications();
+        return;
+      }
       setState(() {
         _busLocations = collapsed;
         _busRevision.value++;
@@ -1854,8 +1966,18 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   }
 
   void _updateETAInfo() {
-    if (_busLocations.isEmpty || widget.pickupPoints.isEmpty) {
+    if (widget.pickupPoints.isEmpty) {
       _etaInfo = '';
+      return;
+    }
+    if (_busLocations.isEmpty) {
+      // Distinguish "no bus assigned to this route" from "the bus exists but
+      // is not sharing its position": the second is the common case (driver
+      // app closed, trip ended) and used to render as a blank pill - the map
+      // looked broken when it was merely silent. No fabricated ETA either way.
+      _etaInfo = _buses.isEmpty
+          ? ''
+          : 'Bus on this route is not sharing its position right now';
       return;
     }
 
@@ -2336,12 +2458,24 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
                                     setSheetState(() {});
                                   }
                                   messenger.showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
+                                    SnackBar(
+                                      content: const Text(
                                         'Notifications are blocked — enable them '
                                         'for this app in system settings.',
                                       ),
                                       backgroundColor: Colors.red,
+                                      action: SnackBarAction(
+                                        label: 'SETTINGS',
+                                        textColor: Colors.white,
+                                        // Opens this app's system settings page
+                                        // (geolocator's openAppSettings is a
+                                        // generic app-settings opener on
+                                        // Android) - the student lands where
+                                        // the permission toggle lives instead
+                                        // of hunting for it.
+                                        onPressed: () =>
+                                            Geolocator.openAppSettings(),
+                                      ),
                                     ),
                                   );
                                   return;
@@ -2617,6 +2751,11 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   }
 
   int? _calculateETA(PickupPoint point) {
+    // An offline snapshot older than the freshness window must not compute
+    // "4 min": the stop sheet and the All-Stops list would claim live
+    // knowledge from a fix that is hours old (the banner shows the age, the
+    // ETA chip did not). Null renders as no chip, same as no bus.
+    if (_offlineTooOld) return null;
     // A bus that already passed this stop (or only stale rows) must not
     // produce an ETA; see _closestServingBus.
     final serving = _closestServingBus(point);
@@ -2671,13 +2810,18 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   }
 
   void _centerOnStop(PickupPoint point) {
-    if (!_mapReady) return;
-    _mapController.move(LatLng(point.latitude, point.longitude), 16);
+    _centerOnLocation(point.latitude, point.longitude);
   }
 
   void _centerOnLocation(double lat, double lng) {
-    if (!_mapReady) return;
-    _mapController.move(LatLng(lat, lng), 16);
+    final target = LatLng(lat, lng);
+    if (!_mapReady) {
+      // Queued, not dropped: onMapReady applies it (a cold-start tap used
+      // to arrive before the first frame and vanish).
+      _pendingFocus = target;
+      return;
+    }
+    _mapController.move(target, 16);
   }
 
   void _zoomToFitAllStops() {
@@ -2886,23 +3030,33 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
                         onMapReady: () {
                           if (mounted) {
                             setState(() => _mapReady = true);
-                            // Frame THIS route's own stop bounds instead of a
-                            // fixed zoom-13 view: each route opens showing its
-                            // whole path (nothing cropped at the edge) and looks
-                            // distinct from the others at first glance. A saved
-                            // "my stop" overrides that to open on the stop the
-                            // student actually waits at.
-                            final focusId = widget.initialFocusStopId;
-                            PickupPoint? focus;
-                            if (focusId != null) {
-                              focus = widget.pickupPoints
-                                  .where((p) => p.id == focusId)
-                                  .firstOrNull;
-                            }
-                            if (focus != null) {
-                              _centerOnStop(focus);
+                            // A notification tap that landed before the
+                            // first frame wins over the default framing:
+                            // it is exactly where the student asked to go.
+                            final pending = _pendingFocus;
+                            _pendingFocus = null;
+                            if (pending != null) {
+                              _mapController.move(pending, 16);
                             } else {
-                              _zoomToFitAllStops();
+                              // Frame THIS route's own stop bounds instead
+                              // of a fixed zoom-13 view: each route opens
+                              // showing its whole path (nothing cropped at
+                              // the edge) and looks distinct from the
+                              // others at first glance. A saved "my stop"
+                              // overrides that to open on the stop the
+                              // student actually waits at.
+                              final focusId = widget.initialFocusStopId;
+                              PickupPoint? focus;
+                              if (focusId != null) {
+                                focus = widget.pickupPoints
+                                    .where((p) => p.id == focusId)
+                                    .firstOrNull;
+                              }
+                              if (focus != null) {
+                                _centerOnStop(focus);
+                              } else {
+                                _zoomToFitAllStops();
+                              }
                             }
                           }
                         },
@@ -3333,17 +3487,27 @@ class _MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     if (rawCreatedAt is String) {
       reportedAt = DateTime.tryParse(rawCreatedAt);
     }
+    // created_at is stamped by the SERVER: age it against the server-derived
+    // clock (_freshnessNow), not the device clock that _formatAge uses for
+    // on-device timestamps - a phone minutes off showed "just now" for an
+    // hour-old report (or "2 h ago" for a fresh one).
+    final age = reportedAt == null
+        ? null
+        : _freshnessNow().difference(reportedAt);
+    final ageText = age == null
+        ? 'Reported by the driver'
+        : age.inMinutes < 1
+        ? 'Reported just now by the driver'
+        : age.inHours < 1
+        ? 'Reported ${age.inMinutes} min ago by the driver'
+        : 'Reported ${age.inHours} h ago by the driver';
     return ListTile(
       leading: Icon(
         isFuel ? Icons.local_gas_station : Icons.build,
         color: isFuel ? Colors.red : Colors.orange.shade800,
       ),
       title: Text(isFuel ? 'Fuel Empty — $busLabel' : 'Bus Fault — $busLabel'),
-      subtitle: Text(
-        reportedAt == null
-            ? 'Reported by the driver'
-            : 'Reported ${_formatAge(reportedAt)} by the driver',
-      ),
+      subtitle: Text(ageText),
       trailing: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(

@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'package:university_point_locator/models/university.dart';
 import 'package:university_point_locator/models/route_model.dart';
+import 'package:university_point_locator/models/pickup_point.dart';
+import 'package:university_point_locator/services/offline_cache.dart';
 import 'package:university_point_locator/services/supabase_service.dart';
 import 'package:university_point_locator/services/my_stop_store.dart';
 import 'package:university_point_locator/screens/map_screen.dart';
@@ -43,7 +46,22 @@ class _UniversityListScreenState extends State<UniversityListScreen> {
     final messenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
     try {
-      final stops = await _service.getPickupPointsForRoute(my.routeId);
+      List<PickupPoint> stops;
+      try {
+        stops = await _service.getPickupPointsForRoute(my.routeId);
+        // Keep the offline snapshot current for the next dead-connection open.
+        unawaited(OfflineCache.instance.saveStopSnapshot(my.routeId, stops));
+      } catch (e) {
+        // Dead connection: fall back to the last cached stop list instead of
+        // refusing to open the map at all - the map itself already has an
+        // offline mode, it just needs the stops to draw.
+        debugPrint('[universities] live stops failed, trying cache: $e');
+        final cached = await OfflineCache.instance.loadStopSnapshot(
+          my.routeId,
+        );
+        if (cached == null || cached.points.isEmpty) rethrow;
+        stops = cached.points;
+      }
       if (!mounted) return;
       // The route may have been deleted, or this stop removed from it,
       // since the card was saved: pushing the map anyway opened a blank

@@ -679,36 +679,37 @@ class SupabaseService {
   /// [buses] is left alone: claiming it for this route would be a guess,
   /// and the admin's unfiltered feed still shows it. [buses] empty (route
   /// not loaded yet) returns nothing rather than every row.
+  ///
+  /// Failures THROW instead of returning an empty list: an empty list is
+  /// a meaningful answer ("no active issues") that the map screen uses to
+  /// drop the banner and silence notifications - returning it for a failed
+  /// read made an outage indistinguishable from "all clear" and retracted
+  /// a healthy banner. The caller keeps its previous state on catch.
   Future<List<Map<String, dynamic>>> getActiveBusIssuesForRoute({
     required List<Bus> buses,
   }) async {
     if (buses.isEmpty) return const [];
-    try {
-      final rows = await _client
-          .from('bus_issues')
-          .select()
-          .eq('status', 'active')
-          .order('created_at', ascending: false)
-          .limit(50);
+    final rows = await _client
+        .from('bus_issues')
+        .select()
+        .eq('status', 'active')
+        .order('created_at', ascending: false)
+        .limit(50);
 
-      final busIds = <int>{};
-      final busNumbers = <String>{};
-      for (final bus in buses) {
-        busIds.add(bus.id);
-        busNumbers.add(bus.busNumber.trim().toLowerCase());
-      }
-
-      return (rows as List).whereType<Map<String, dynamic>>().where((row) {
-        final id = (row['bus_id'] as num?)?.toInt();
-        final number =
-            (row['bus_number'] as String? ?? '').trim().toLowerCase();
-        return (id != null && busIds.contains(id)) ||
-            (number.isNotEmpty && busNumbers.contains(number));
-      }).toList();
-    } catch (e) {
-      debugPrint('[issues] route issue read failed: $e');
-      return const [];
+    final busIds = <int>{};
+    final busNumbers = <String>{};
+    for (final bus in buses) {
+      busIds.add(bus.id);
+      busNumbers.add(bus.busNumber.trim().toLowerCase());
     }
+
+    return (rows as List).whereType<Map<String, dynamic>>().where((row) {
+      final id = (row['bus_id'] as num?)?.toInt();
+      final number =
+          (row['bus_number'] as String? ?? '').trim().toLowerCase();
+      return (id != null && busIds.contains(id)) ||
+          (number.isNotEmpty && busNumbers.contains(number));
+    }).toList();
   }
 
   /// Realtime channel for `bus_issues`, mirroring the admin dashboard's
