@@ -55,6 +55,17 @@ class _StopEditorScreenState extends State<StopEditorScreen> {
     _loadRouteOptions();
   }
 
+  /// Label-only placeholder for routes the admin created with
+  /// "University: None". [_RouteOption.university] is read nowhere except
+  /// the dropdown label, so this synthetic row is never used as a key,
+  /// never written, and never leaves this screen.
+  static final University _noUniversity = University(
+    id: 0,
+    name: 'No university',
+    city: '',
+    createdAt: DateTime.now(),
+  );
+
   Future<void> _loadRouteOptions() async {
     setState(() {
       _loadingRoutes = true;
@@ -68,6 +79,14 @@ class _StopEditorScreenState extends State<StopEditorScreen> {
         for (final route in routes) {
           options.add(_RouteOption(university, route));
         }
+      }
+      // Second pass: routes with university_id IS NULL (the route
+      // dialog's "None" option). The loop above can never return them -
+      // without this the admin could CREATE such a route but never open
+      // it in this editor, leaving its stops editable only via SQL.
+      final unaffiliated = await _service.getRoutesWithoutUniversity();
+      for (final route in unaffiliated) {
+        options.add(_RouteOption(_noUniversity, route));
       }
       if (!mounted) return;
       setState(() {
@@ -480,10 +499,19 @@ class _StopPointEditorState extends State<StopPointEditor> {
         pointName: name,
         latitude: _picked.latitude,
         longitude: _picked.longitude,
+        // The editor has no address / estimated-time fields, but
+        // upsertPickupPoint ALWAYS puts these keys in the update payload -
+        // omitting them here sends explicit nulls and PostgREST writes
+        // `SET address = NULL, estimated_time_from_previous = NULL` on
+        // every save, silently wiping seeded data (the student stop sheet
+        // then loses its address line forever). Pass the stored values
+        // through so an edit changes only what the editor actually edits.
+        address: widget.existing?.address,
         landmark: _landmarkController.text.trim().isEmpty
             ? null
             : _landmarkController.text.trim(),
         orderIndex: widget.existing?.orderIndex ?? widget.nextOrderIndex,
+        estimatedTimeFromPrevious: widget.existing?.estimatedTimeFromPrevious,
       );
       if (!mounted) return;
       Navigator.pop(context, saved);

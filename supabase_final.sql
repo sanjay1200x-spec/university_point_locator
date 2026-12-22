@@ -13,8 +13,12 @@
 -- #  supabase_security_fix.sql (RLS hardening - ALWAYS LAST, re-runnable).    #
 -- #############################################################################
 -- ============================================
--- COMPLETE SETUP: Run this in Supabase SQL Editor
--- Safe to run on existing DB (CREATE IF NOT EXISTS)
+-- COMPLETE SETUP: Run this in Supabase SQL Editor - FIRST DEPLOYMENT ONLY.
+-- NOT safe to re-run on a live database: only the CREATE TABLE block is
+-- IF NOT EXISTS. The seed/reset block near the end DELETEs every bus,
+-- route, stop, trip and SOS row, and the policies here recreate the
+-- ORIGINAL permissive RLS - silently reverting supabase_security_fix.sql.
+-- Re-runnable hardening lives in supabase_security_fix.sql, never here.
 -- ============================================
 
 BEGIN;

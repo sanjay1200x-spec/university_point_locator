@@ -1191,6 +1191,17 @@ class _AdminDashboardState extends State<AdminDashboard> {
     if (action is int || action == 'unassign') {
       final sameName = await _countDriversNamed(driverName);
       if (!mounted) return;
+      if (sameName == null) {
+        // Probe failed: proceeding would evaluate `null > 1` as false and
+        // run the write blind - exactly the cross-link the guard exists
+        // to prevent. Block: the write is cheap to retry, a wrong-row
+        // update on both same-named drivers is not.
+        _showError(
+          'Could not check for other drivers named "$driverName" '
+          '(connection problem). Nothing was changed - try again.',
+        );
+        return;
+      }
       if (sameName > 1) {
         _showError(
           'Several drivers are named "$driverName". Rename one of them '
@@ -1233,10 +1244,12 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   /// How many driver-role profiles carry [name] - the cross-link guard for
-  /// name-keyed bus assignment. Returns 0 on any read failure: the write
-  /// path below still row-verifies, so a failed probe degrades to the old
-  /// behavior rather than blocking assignments forever.
-  Future<int> _countDriversNamed(String name) async {
+  /// name-keyed bus assignment. Returns null on any read failure: the
+  /// caller BLOCKS the write when the result is unknown, because the old
+  /// fail-open (`return 0` = "no duplicate") ran the assignment blind on a
+  /// transient profiles read error - hitting BOTH drivers sharing the
+  /// name, which is precisely the victim the guard was written to protect.
+  Future<int?> _countDriversNamed(String name) async {
     try {
       final rows = await supabase
           .from('profiles')
@@ -1246,7 +1259,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
       return List<Map<String, dynamic>>.from(rows as List).length;
     } catch (e) {
       debugPrint('[admin] duplicate-name probe failed: $e');
-      return 0;
+      return null;
     }
   }
 

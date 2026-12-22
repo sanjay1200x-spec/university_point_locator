@@ -20,6 +20,12 @@
 --
 --  WHAT IT DOES NOT GRANT: bus writes still need
 --  supabase_admin_buses.sql (Add Bus, Edit Bus, driver assignment).
+--
+--  ALSO: profiles realtime publication - the dashboard subscribes to
+--  profiles (a driver who signs up appears immediately); Supabase only
+--  emits change events for tables in the supabase_realtime publication
+--  and no other script adds profiles, so without the block at the bottom
+--  the subscription silently never fires.
 -- ============================================================
 
 -- ---------- profiles: admin DELETE (reject / remove account) ----------
@@ -98,3 +104,29 @@ $$;
 ALTER TABLE public.buses DROP CONSTRAINT IF EXISTS buses_route_id_fkey;
 ALTER TABLE public.buses ADD CONSTRAINT buses_route_id_fkey
   FOREIGN KEY (route_id) REFERENCES public.routes(id) ON DELETE SET NULL;
+
+-- ---------- profiles: realtime publication (admin dashboard live feed) ----------
+-- admin_dashboard.dart subscribes to `profiles` so a driver who registers
+-- while the dashboard is open appears without a pull-to-refresh. Supabase
+-- only emits Postgres Changes for tables in the supabase_realtime
+-- publication (same reason bus_locations / sos_alerts / bus_issues each
+-- carry this block) - and no script in this repo ever added `profiles`,
+-- so on a fresh deployment the subscription connects cleanly and delivers
+-- NOTHING, forever, with no error (`.subscribe()` has no status handler).
+-- Idempotent: already a member? nothing happens.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime'
+      AND schemaname = 'public'
+      AND tablename = 'profiles'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+  END IF;
+END $$;
+
+-- Verify: SELECT tablename FROM pg_publication_tables
+--          WHERE pubname = 'supabase_realtime' AND tablename = 'profiles';
+-- Expect: one row. Then open the dashboard, register a driver from a
+-- second phone, and the pending list updates without refreshing.

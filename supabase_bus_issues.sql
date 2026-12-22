@@ -65,10 +65,17 @@ CREATE POLICY "Bus issues insert" ON public.bus_issues
 -- bus_issues has no route_id — it reaches the route through buses.route_id
 -- or the bus_number snapshot). The IN-list is deliberate, not redundant:
 -- the CHECK allows only these two types today, and any future type stays
--- admin/owner-only until it is listed here on purpose. Anon sees nothing.
+-- admin/owner-only until it is listed here on purpose.
+--
+-- TO authenticated is LOAD-BEARING: without it the anon role (the public
+-- key ships in the APK) also matches this policy, the third disjunct is
+-- TRUE for every row, and anon reads every report's driver_name, user_id
+-- and live coordinates - contradicting this file's own verification step
+-- ("401/403 or [] for anon"). Bound to authenticated, anon matches no
+-- policy at all and RLS returns zero rows.
 DROP POLICY IF EXISTS "Bus issues select" ON public.bus_issues;
 CREATE POLICY "Bus issues select" ON public.bus_issues
-  FOR SELECT
+  FOR SELECT TO authenticated
   USING (
       public.is_admin()
       OR auth.uid() = user_id

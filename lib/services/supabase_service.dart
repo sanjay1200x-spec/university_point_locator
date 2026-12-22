@@ -45,6 +45,30 @@ class SupabaseService {
     }
   }
 
+  /// Routes with `university_id IS NULL`.
+  ///
+  /// The admin route dialog offers a "None" university item (null value),
+  /// so the admin CAN create a route belonging to
+  /// no university - but [getRoutesForUniversity]'s `.eq('university_id',
+  /// ...)` can never return such a row, which made the route invisible to
+  /// the stop editor (stops only editable via raw SQL). The stop editor
+  /// calls this as a second pass after the per-university loop.
+  Future<List<RouteModel>> getRoutesWithoutUniversity() async {
+    try {
+      final response = await _client
+          .from('routes')
+          .select()
+          .isFilter('university_id', null)
+          .order('route_name', ascending: true);
+
+      return (response as List)
+          .map((item) => RouteModel.fromJson(item))
+          .toList();
+    } catch (e) {
+      throw Exception('Failed to load routes: $e');
+    }
+  }
+
   Future<List<PickupPoint>> getPickupPointsForRoute(int routeId) async {
     try {
       final response = await _client

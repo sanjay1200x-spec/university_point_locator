@@ -1,16 +1,23 @@
 -- ============================================================================
 -- supabase_route_fix.sql  —  Fix the PTS Route loop + Qamber Bus Stop
 -- Evidence: OSRM (the app's own routing engine) + Google Maps + OpenStreetMap
--- Run in the Supabase SQL Editor. Safe / idempotent. No app rebuild needed.
+-- Run in the Supabase SQL Editor. No app rebuild needed.
+--
+-- IDEMPOTENCE NOTE: routes are targeted by NAME, not by the ids (7/8/9)
+-- this script's original evidence run had - a fresh deployment seeds
+-- routes 1/2/3, so hardcoded ids silently update 0 rows while reporting
+-- success. Every UPDATE prints its row count (RAISE NOTICE) so a no-op is
+-- visible in the SQL editor output instead of reading as a fix.
 -- ============================================================================
 
 -- ---------------------------------------------------------------------------
 -- DIAGNOSTIC (read-only): confirm what you have before changing anything
 -- ---------------------------------------------------------------------------
-SELECT id, route_id, order_index, point_name, latitude, longitude
-FROM pickup_points
-WHERE route_id IN (7, 8, 9)
-ORDER BY route_id, order_index;
+SELECT p.route_id, r.route_name, p.order_index, p.point_name, p.latitude, p.longitude
+FROM pickup_points p
+JOIN routes r ON r.id = p.route_id
+WHERE r.route_name IN ('PTS Route', 'Nae Dare  PTS Route', 'OPP Colony Route')
+ORDER BY p.route_id, p.order_index;
 
 -- Duplicate-route check (re-runnable seed scripts can leave duplicates)
 SELECT route_id, COUNT(*) AS stop_count
@@ -38,14 +45,31 @@ ORDER BY route_id;
 -- the real service order — see the note at the bottom if the Chowk is first.
 
 BEGIN;
+DO $$
+DECLARE n int;
+BEGIN
   UPDATE pickup_points
   SET order_index = 3
-  WHERE route_id = 7 AND point_name = 'University Chowk' AND order_index = 2;
+  WHERE route_id IN (SELECT id FROM routes WHERE route_name = 'PTS Route')
+    AND point_name = 'University Chowk' AND order_index = 2;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'FIX A step 1 (Chowk -> 3): % row(s)', n;
 
   UPDATE pickup_points
   SET order_index = 2
-  WHERE route_id = 7 AND point_name = 'Student Hostel Stop' AND order_index = 3;
+  WHERE route_id IN (SELECT id FROM routes WHERE route_name = 'PTS Route')
+    AND point_name = 'Student Hostel Stop' AND order_index = 3;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RAISE NOTICE 'FIX A step 2 (Hostel -> 2): % row(s)', n;
+END $$;
 COMMIT;
+
+-- Verify the swap actually landed (expect Hostel = 2, Chowk = 3):
+SELECT p.order_index, p.point_name
+FROM pickup_points p
+JOIN routes r ON r.id = p.route_id
+WHERE r.route_name = 'PTS Route'
+ORDER BY p.order_index;
 
 
 -- ---------------------------------------------------------------------------
