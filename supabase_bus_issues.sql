@@ -8,6 +8,12 @@
 --  `sos_alerts` has no message/type column, and overloading `user_name` with
 --  issue types would break the SOS display contract.
 --
+--  STUDENTS SEE IT TOO: a student waiting at a stop is the person a fuel
+--  empty / bus fault actually strands. The map screen subscribes to this
+--  table, notifies the device, and banners the route — so the SELECT policy
+--  below widens past admin-or-owner to every authenticated reader for the
+--  two CHECK-allowed issue types. Resolving stays admin-only.
+--
 --  COLUMNS THE ADMIN SEES (all required by the spec):
 --    bus          -> bus_id (FK, SET NULL on delete) + bus_number snapshot
 --    driver       -> user_id (FK-less UUID) + driver_name snapshot
@@ -54,11 +60,20 @@ CREATE POLICY "Bus issues insert" ON public.bus_issues
   WITH CHECK (auth.uid() = user_id);
 
 -- SELECT: admin reads every report (the dashboard's live feed); the filing
--- driver can read their own back. Anon sees nothing.
+-- driver can read their own back; STUDENTS read the two operational issue
+-- types so the map screen can notify them (route match happens client-side:
+-- bus_issues has no route_id — it reaches the route through buses.route_id
+-- or the bus_number snapshot). The IN-list is deliberate, not redundant:
+-- the CHECK allows only these two types today, and any future type stays
+-- admin/owner-only until it is listed here on purpose. Anon sees nothing.
 DROP POLICY IF EXISTS "Bus issues select" ON public.bus_issues;
 CREATE POLICY "Bus issues select" ON public.bus_issues
   FOR SELECT
-  USING (public.is_admin() OR auth.uid() = user_id);
+  USING (
+      public.is_admin()
+      OR auth.uid() = user_id
+      OR issue_type IN ('fuel_empty', 'bus_fault')
+  );
 
 -- UPDATE: resolving a report (status + resolved_at) is an admin action,
 -- mirroring the SOS resolve path in admin_dashboard.dart.
@@ -105,6 +120,13 @@ END $$;
 --       As an approved driver, tap Fuel Empty on the dashboard ->
 --       the admin dashboard (logged in as admin) must show the report
 --       WITHOUT refreshing, with bus, driver, type, pin and time.
+--
+--    4. As a STUDENT (signed in, same app), with the map screen open on
+--       the reported bus's route: the red banner appears, the device
+--       notification fires, and when the admin resolves the report the
+--       banner clears (realtime UPDATE). A student on a DIFFERENT route
+--       sees nothing — bus_issues has no route column, so the match runs
+--       through buses.route_id / bus_number in the client.
 --
 --  TO GRANT ADMIN (unchanged, from supabase_security_fix.sql):
 --      UPDATE public.profiles SET role = 'admin', is_approved = true

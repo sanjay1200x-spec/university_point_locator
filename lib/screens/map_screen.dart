@@ -55,8 +55,10 @@ class _MapScreenState extends State<MapScreen> {
   bool _mapReady = false;
 
   StreamSubscription? _busSubscription;
+
   /// Consecutive restarts of a closed bus feed; a healthy tick resets it.
   int _busFeedRestarts = 0;
+
   /// Pending restart of a closed bus feed (see [_scheduleBusFeedRestart]).
   Timer? _busFeedRestart;
 
@@ -68,15 +70,18 @@ class _MapScreenState extends State<MapScreen> {
   // flutter_map layers take Lists; Google Maps took Sets.
   final List<Marker> _pickupMarkers = [];
   final List<Marker> _busMarkers = [];
+
   /// Route geometry used ONLY for map-matching bus markers (see
   /// [snapToRoute] / [_updateBusMarkers]). Kept separate from [_polylines]
   /// because navigation overwrites the drawn polyline with a
   /// user-position based route that is not the bus route.
   List<LatLng> _routePoints = [];
+
   /// Snap radius (metres) for that map-matching: within it the fix is on
   /// the route and drawn on the road; beyond it the fix is a genuine
   /// detour or a bad reading and is shown honestly where it actually is.
   static const double _busSnapDistance = 50.0;
+
   /// The route polyline currently drawn over the map.
   ///
   /// Reassigned as a *fresh list* (never mutated in place): flutter_map caches
@@ -93,6 +98,7 @@ class _MapScreenState extends State<MapScreen> {
   /// rebuilds; listening here keeps their ETAs live while open.
   final ValueNotifier<int> _busRevision = ValueNotifier<int>(0);
   final Map<int, bool> _notificationsEnabled = {};
+
   /// Last "bus approaching" alert per "stopId:busId", session-scoped: one
   /// alert per bus per stop per 10 minutes instead of one per GPS tick.
   static final Map<String, DateTime> _lastArrivalAlert = {};
@@ -116,6 +122,22 @@ class _MapScreenState extends State<MapScreen> {
   /// emits on new inserts, so without a clock nothing ages out when quiet.
   Timer? _refreshTimer;
 
+  /// Active, route-matched bus issues (Fuel Empty / Bus Fault) — the
+  /// student's copy of the admin's live-alert feed. Route match runs in
+  /// SupabaseService.getActiveBusIssuesForRoute (bus_issues has no route
+  /// column), so this list is already scoped when it lands here.
+  List<Map<String, dynamic>> _activeBusIssues = [];
+  RealtimeChannel? _busIssueChannel;
+
+  /// Issue ids already announced as a device notification this app
+  /// session. STATIC on purpose: the screen is rebuilt on every route
+  /// switch, and a rebuild must not re-announce the same report.
+  static final Set<int> _announcedIssueIds = {};
+
+  /// Issue ids the student closed from the banner this session. A new
+  /// report's id is not in the set, so it re-arms the banner by itself.
+  final Set<int> _dismissedIssueIds = {};
+
   /// Location-help dialog shown at most once per session.
   bool _locationHelpShown = false;
 
@@ -138,16 +160,19 @@ class _MapScreenState extends State<MapScreen> {
 
   bool _isLoading = true;
   String? _error;
+
   /// When set, the map is showing the last cached bus fixes (data connection
   /// is down) and this holds the snapshot's write time - rendered as an
   /// "offline, last updated X ago" banner so stale data is never mistaken
   /// for live.
   DateTime? _offlineSnapshotAt;
+
   /// True while rendering cached (offline) data. Suppresses the staleness
   /// aging - which is built to HIDE old rows - so last-known positions stay
   /// on screen; cleared the moment a live tick or a successful poll lands.
   bool _offlineMode = false;
   bool _followBus = true;
+
   /// Bus the camera is pinned to once following starts, so alternating
   /// reports from two buses cannot teleport the camera between them.
   int? _followBusId;
@@ -164,28 +189,35 @@ class _MapScreenState extends State<MapScreen> {
   /// Guidance is active: banner shown, camera follows the user, off-route
   /// detection and arrival are armed.
   bool _navigating = false;
+
   /// A route is being calculated (start or reroute) - drives the banner's
   /// "Calculating route.../Rerouting..." state.
   bool _navRouting = false;
+
   /// Voice guidance on/off (session only).
   bool _navVoice = true;
   RouteFollower? _follower;
   RouteProgress? _progress;
+
   /// Last announced step, so speech and haptics fire once per maneuver.
   int _spokenStepIndex = -1;
+
   /// Next stop the user is heading for; reroutes join the route after it
   /// instead of backtracking to a stop they already passed.
   int _navNextStopIndex = 0;
   PickupPoint? _navDestination;
   int _navDestinationIndex = 0;
+
   /// Bumped on start/cancel so an in-flight fetch cannot resurrect a
   /// navigation the user already ended.
   int _navSession = 0;
   DateTime? _lastRerouteAt;
+
   /// Position on the reroute backoff ladder: 0 waits 20 s, then 40, 80,
   /// 160, 300 s max - a dead network must not hammer the public routers
   /// once per GPS fix. Reset when a reroute succeeds.
   int _rerouteFailures = 0;
+
   /// Off-route episode latch: entered when the user crosses 45 m off the
   /// polyline, held until they are back under 30 m. Hysteresis so GPS
   /// hovering at the threshold cannot retrigger a reroute every fix.
@@ -210,6 +242,10 @@ class _MapScreenState extends State<MapScreen> {
     _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       _ageOutStaleBuses();
       _pollBusLocations();
+      // Same floor contract as the bus poll: realtime is the optimization,
+      // this read is what catches a dropped socket, an INSERT missed while
+      // the app was suspended, or an admin resolve that arrived offline.
+      unawaited(_refreshBusIssues());
     });
   }
 
@@ -219,6 +255,11 @@ class _MapScreenState extends State<MapScreen> {
     _busSubscription?.cancel();
     _busFeedRestart?.cancel();
     _refreshTimer?.cancel();
+    final issueChannel = _busIssueChannel;
+    _busIssueChannel = null;
+    if (issueChannel != null) {
+      unawaited(Supabase.instance.client.removeChannel(issueChannel));
+    }
     // NotificationService is a singleton that outlives this screen; leaving
     // the callback registered would let a later notification tap call
     // _mapController.move() on an already-disposed controller.
@@ -300,8 +341,7 @@ class _MapScreenState extends State<MapScreen> {
   /// stops walking must still produce fixes, or arrival and reroute can
   /// never re-evaluate. Processing is throttled in [_handlePosition].
   void _startMyLocationStream({int distanceFilter = 10}) {
-    if (distanceFilter == _positionFilter &&
-        _myPositionSubscription != null) {
+    if (distanceFilter == _positionFilter && _myPositionSubscription != null) {
       return;
     }
     _positionFilter = distanceFilter;
@@ -485,8 +525,7 @@ class _MapScreenState extends State<MapScreen> {
         // Baseline geometry for bus map-matching: the stop-to-stop line,
         // upgraded to the real road geometry when it arrives below.
         _routePoints = [
-          for (final p in widget.pickupPoints)
-            LatLng(p.latitude, p.longitude),
+          for (final p in widget.pickupPoints) LatLng(p.latitude, p.longitude),
         ];
         _polylines = [
           Polyline(
@@ -635,7 +674,9 @@ class _MapScreenState extends State<MapScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Could not calculate a route - check your connection'),
+            content: Text(
+              'Could not calculate a route - check your connection',
+            ),
             backgroundColor: Colors.red,
           ),
         );
@@ -652,10 +693,7 @@ class _MapScreenState extends State<MapScreen> {
     final points = <LatLng>[current];
     if (widget.pickupPoints.isEmpty) return points;
 
-    final last = math.min(
-      _navDestinationIndex,
-      widget.pickupPoints.length - 1,
-    );
+    final last = math.min(_navDestinationIndex, widget.pickupPoints.length - 1);
     for (var i = _navNextStopIndex; i <= last; i++) {
       final stop = widget.pickupPoints[i];
       points.add(LatLng(stop.latitude, stop.longitude));
@@ -696,13 +734,11 @@ class _MapScreenState extends State<MapScreen> {
     // _navNextStopIndex keeps advancing during the trip and must not shift
     // the arrive-step <-> stop-name mapping while speaking.
     _navViaNames = [
-      for (var i = _navNextStopIndex;
-          i <=
-              math.min(
-                _navDestinationIndex,
-                widget.pickupPoints.length - 1,
-              );
-          i++)
+      for (
+        var i = _navNextStopIndex;
+        i <= math.min(_navDestinationIndex, widget.pickupPoints.length - 1);
+        i++
+      )
         widget.pickupPoints[i].pointName,
     ];
     debugPrint(
@@ -894,7 +930,8 @@ class _MapScreenState extends State<MapScreen> {
     final steps = _follower?.steps ?? const <RouteStep>[];
     // nextStepIndex can equal steps.length once the last maneuver is
     // passed - indexing blindly there was a latent RangeError.
-    final nextStep = (progress != null &&
+    final nextStep =
+        (progress != null &&
             progress.nextStepIndex >= 0 &&
             progress.nextStepIndex < steps.length)
         ? steps[progress.nextStepIndex]
@@ -1126,8 +1163,12 @@ class _MapScreenState extends State<MapScreen> {
 
       // Refresh the offline snapshot (best-effort): the next dead-connection
       // open shows these positions instead of a blank map.
-      unawaited(OfflineCache.instance.saveBusListSnapshot(widget.route.id, buses));
-      unawaited(OfflineCache.instance.saveBusSnapshot(widget.route.id, locations));
+      unawaited(
+        OfflineCache.instance.saveBusListSnapshot(widget.route.id, buses),
+      );
+      unawaited(
+        OfflineCache.instance.saveBusSnapshot(widget.route.id, locations),
+      );
 
       // Start (or restart) the live feed only now that `_buses` is known, so
       // events can be narrowed to this route's buses from the first tick.
@@ -1137,6 +1178,12 @@ class _MapScreenState extends State<MapScreen> {
       // leaving this map blank until the next 30 s poll. The poll is
       // self-guarding and skips its setState when nothing changed.
       unawaited(_pollBusLocations());
+
+      // The student bus-issue feed starts only now for the same reason:
+      // the route match needs `_buses`, and this first read announces
+      // whatever is already active — the moment a student opens the map
+      // is exactly when they should learn their bus is out of fuel.
+      _setupBusIssueFeed();
 
       _updateBusMarkers();
       _updateETAInfo();
@@ -1171,6 +1218,10 @@ class _MapScreenState extends State<MapScreen> {
         // Live feed may already be running from a prior successful load;
         // restart it against the cached bus list so recovery is automatic.
         _subscribeToBusLocations();
+        // Idempotent (cancels its own prior channel): even offline the
+        // feed arms itself — the read then fails quietly and the 30 s
+        // timer keeps retrying until connectivity returns.
+        _setupBusIssueFeed();
         _updateBusMarkers();
         _updateETAInfo();
         debugPrint(
@@ -1250,7 +1301,9 @@ class _MapScreenState extends State<MapScreen> {
         _busFeedRestarts = 0;
         _subscribeToBusLocations();
       });
-      debugPrint('[map] bus feed closed - restart budget spent, cool-down 60 s');
+      debugPrint(
+        '[map] bus feed closed - restart budget spent, cool-down 60 s',
+      );
       return;
     }
     _busFeedRestart?.cancel();
@@ -1286,8 +1339,9 @@ class _MapScreenState extends State<MapScreen> {
 
         // Custom bus marker with colour based on speed (mirrors the old Google
         // hues: azure when moving, violet when stopped).
-        final Color markerColor =
-            loc.speed > 2 ? Colors.cyan : Colors.deepPurple;
+        final Color markerColor = loc.speed > 2
+            ? Colors.cyan
+            : Colors.deepPurple;
 
         // Map-match for display: raw GPS wanders off the drawn road line
         // (fields, alleys, tree cover), which reads to a student as "the
@@ -1552,8 +1606,7 @@ class _MapScreenState extends State<MapScreen> {
           collapsed.length == _busLocations.length &&
           collapsed.every(
             (loc) => _busLocations.any(
-              (cur) =>
-                  cur.busId == loc.busId && cur.timestamp == loc.timestamp,
+              (cur) => cur.busId == loc.busId && cur.timestamp == loc.timestamp,
             ),
           );
       if (unchanged) return;
@@ -1570,6 +1623,88 @@ class _MapScreenState extends State<MapScreen> {
       debugPrint('[map] REST poll refreshed ${collapsed.length} bus row(s)');
     } catch (e) {
       debugPrint('[map] REST poll failed: $e');
+    }
+  }
+
+  /// Arms the student's bus-issue feed: one realtime channel for the
+  /// instant path, plus the initial read for whatever is already active.
+  /// Safe to call again (a reload or the offline fallback both do): it
+  /// cancels its own prior channel first, and the static announce set
+  /// keeps the second call from re-notifying the same reports.
+  void _setupBusIssueFeed() {
+    final previous = _busIssueChannel;
+    _busIssueChannel = null;
+    if (previous != null) {
+      unawaited(Supabase.instance.client.removeChannel(previous));
+    }
+    _busIssueChannel = _service.subscribeToBusIssues(
+      onChanged: () => unawaited(_refreshBusIssues()),
+    );
+    unawaited(_refreshBusIssues());
+  }
+
+  /// Route-scoped bus-issue refresh — the floor under realtime, same
+  /// contract as [_pollBusLocations]. Announces reports this session has
+  /// not announced yet (the first run announces whatever is active;
+  /// later runs announce only what arrived), drops banner state and tray
+  /// notification for reports that left the active set, and never clears
+  /// a healthy banner just because one read failed.
+  Future<void> _refreshBusIssues() async {
+    if (!mounted) return;
+    try {
+      final rows = await _service.getActiveBusIssuesForRoute(buses: _buses);
+      if (!mounted) return;
+
+      // Dedup gate: Set.add returns false for an id already announced, so
+      // two overlapping refreshes (realtime + timer) announce once.
+      final fresh = <Map<String, dynamic>>[];
+      for (final row in rows) {
+        final id = (row['id'] as num?)?.toInt();
+        if (id != null && _announcedIssueIds.add(id)) fresh.add(row);
+      }
+
+      final currentIds =
+          rows.map((r) => (r['id'] as num?)?.toInt()).whereType<int>().toSet();
+      final previousIds = _activeBusIssues
+          .map((r) => (r['id'] as num?)?.toInt())
+          .whereType<int>()
+          .toSet();
+      // Resolved (or no longer attributable to this route): silence the
+      // tray notification, forget the dismissal so a later reappearance
+      // of the same id is treated as news again.
+      for (final id in previousIds.difference(currentIds)) {
+        unawaited(NotificationService().cancelBusIssueNotification(id));
+        _dismissedIssueIds.remove(id);
+        _announcedIssueIds.remove(id);
+      }
+
+      if (rows.length != _activeBusIssues.length ||
+          !_activeBusIssues.every(
+            (row) => currentIds.contains((row['id'] as num?)?.toInt()),
+          )) {
+        setState(() => _activeBusIssues = rows);
+      }
+
+      for (final row in fresh) {
+        final id = (row['id'] as num?)?.toInt();
+        if (id == null) continue;
+        unawaited(
+          NotificationService().showBusIssueNotification(
+            issueId: id,
+            isFuelEmpty: row['issue_type'] == 'fuel_empty',
+            busNumber: (row['bus_number'] as String?) ?? '',
+          ),
+        );
+      }
+
+      if (fresh.isNotEmpty || previousIds.length != currentIds.length) {
+        debugPrint(
+          '[issues] ${rows.length} active route issue(s), '
+          '${fresh.length} newly announced',
+        );
+      }
+    } catch (e) {
+      debugPrint('[issues] route issue refresh failed: $e');
     }
   }
 
@@ -1686,8 +1821,7 @@ class _MapScreenState extends State<MapScreen> {
       // the first one instead of stacking.
       final key = '${point.id}:${serving.busId}';
       final last = _lastArrivalAlert[key];
-      if (last != null &&
-          now.difference(last) < const Duration(minutes: 10)) {
+      if (last != null && now.difference(last) < const Duration(minutes: 10)) {
         continue;
       }
       _lastArrivalAlert[key] = now;
@@ -1830,8 +1964,10 @@ class _MapScreenState extends State<MapScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Failed to send SOS. Please try again or call '
-                'emergency services directly.'),
+            content: Text(
+              'Failed to send SOS. Please try again or call '
+              'emergency services directly.',
+            ),
             backgroundColor: Colors.red,
           ),
         );
@@ -1914,312 +2050,318 @@ class _MapScreenState extends State<MapScreen> {
           builder: (context, _, _) {
             return StatefulBuilder(
               builder: (context, setSheetState) {
-            // ETA comes from a bus that is actually still serving this
-            // stop (fresh, not yet past it); [live] is the freshest bus
-            // either way and drives the distance fallback.
-            final eta = _calculateETA(point);
-            final serving = _closestServingBus(point);
-            final live = _closestFreshBus(point);
-            final isNotifying = _notificationsEnabled[point.id] ?? false;
+                // ETA comes from a bus that is actually still serving this
+                // stop (fresh, not yet past it); [live] is the freshest bus
+                // either way and drives the distance fallback.
+                final eta = _calculateETA(point);
+                final serving = _closestServingBus(point);
+                final live = _closestFreshBus(point);
+                final isNotifying = _notificationsEnabled[point.id] ?? false;
 
-            return Container(
-              padding: const EdgeInsets.all(20),
-              // 🔴 FIX: Add constraints to prevent overflow
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(context).size.height * 0.7,
-              ),
-              child: SingleChildScrollView(
-                // 🔴 FIX: Make content scrollable
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // Stop number badge
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.blue[50],
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        'Stop #${point.orderIndex}',
-                        style: const TextStyle(
-                          color: Colors.blue,
-                          fontWeight: FontWeight.bold,
+                return Container(
+                  padding: const EdgeInsets.all(20),
+                  // 🔴 FIX: Add constraints to prevent overflow
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.of(context).size.height * 0.7,
+                  ),
+                  child: SingleChildScrollView(
+                    // 🔴 FIX: Make content scrollable
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Stop number badge
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.blue[50],
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            'Stop #${point.orderIndex}',
+                            style: const TextStyle(
+                              color: Colors.blue,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
+                        const SizedBox(height: 12),
 
-                    // Stop name
-                    Text(
-                      point.pointName,
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
+                        // Stop name
+                        Text(
+                          point.pointName,
+                          style: const TextStyle(
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
 
-                    // Landmark
-                    if (point.landmark != null) ...[
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.place, size: 16, color: Colors.grey[600]),
-                          const SizedBox(width: 4),
-                          Text(
-                            point.landmark!,
-                            style: TextStyle(color: Colors.grey[600]),
+                        // Landmark
+                        if (point.landmark != null) ...[
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.place,
+                                size: 16,
+                                color: Colors.grey[600],
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                point.landmark!,
+                                style: TextStyle(color: Colors.grey[600]),
+                              ),
+                            ],
                           ),
                         ],
-                      ),
-                    ],
-                    const SizedBox(height: 16),
+                        const SizedBox(height: 16),
 
-                    // ETA card. Shown whenever a FRESH bus exists; the copy
-                    // degrades honestly (ETA -> passed -> distance) instead
-                    // of vanishing when a bus stops in traffic, which used
-                    // to blank the card completely.
-                    if (live != null)
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: Colors.blue[50],
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: Colors.blue),
-                        ),
-                        child: Column(
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                        // ETA card. Shown whenever a FRESH bus exists; the copy
+                        // degrades honestly (ETA -> passed -> distance) instead
+                        // of vanishing when a bus stops in traffic, which used
+                        // to blank the card completely.
+                        if (live != null)
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: Colors.blue[50],
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.blue),
+                            ),
+                            child: Column(
                               children: [
-                                const Icon(
-                                  Icons.access_time,
-                                  color: Colors.blue,
-                                ),
-                                const SizedBox(width: 8),
-                                // Flexible: the "already passed" copy at
-                                // fontSize 18 exceeds the sheet's content
-                                // width on small phones inside a centered
-                                // Row (RenderFlex overflow).
-                                Flexible(
-                                  child: Text(
-                                    _offlineTooOld
-                                        ? 'Offline - live arrival time '
-                                            'unavailable'
-                                        : eta == null
-                                        ? 'The last bus has already passed this stop'
-                                        : eta == 0
-                                        ? 'Bus is at this stop now'
-                                        : 'Bus arrives in $eta minutes',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.bold,
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    const Icon(
+                                      Icons.access_time,
                                       color: Colors.blue,
                                     ),
-                                  ),
+                                    const SizedBox(width: 8),
+                                    // Flexible: the "already passed" copy at
+                                    // fontSize 18 exceeds the sheet's content
+                                    // width on small phones inside a centered
+                                    // Row (RenderFlex overflow).
+                                    Flexible(
+                                      child: Text(
+                                        _offlineTooOld
+                                            ? 'Offline - live arrival time '
+                                                  'unavailable'
+                                            : eta == null
+                                            ? 'The last bus has already passed this stop'
+                                            : eta == 0
+                                            ? 'Bus is at this stop now'
+                                            : 'Bus arrives in $eta minutes',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.blue,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'Distance: ${(serving ?? live).distanceTo(point.latitude, point.longitude).toStringAsFixed(2)} km',
+                                  style: TextStyle(color: Colors.grey[600]),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Distance: ${(serving ?? live).distanceTo(point.latitude, point.longitude).toStringAsFixed(2)} km',
-                              style: TextStyle(color: Colors.grey[600]),
-                            ),
-                          ],
-                        ),
-                      ),
-                    const SizedBox(height: 16),
+                          ),
+                        const SizedBox(height: 16),
 
-                    // NOTIFY ME BUTTON
-                    ElevatedButton.icon(
-                      onPressed: () async {
-                        // Capture before the awaits: `context` here belongs to
-                        // the modal bottom sheet, which the user CAN dismiss
-                        // while the request is in flight, so the `mounted`
-                        // check below (which guards the State, not this
-                        // context) is not enough on its own.
-                        final messenger = ScaffoldMessenger.of(context);
+                        // NOTIFY ME BUTTON
+                        ElevatedButton.icon(
+                          onPressed: () async {
+                            // Capture before the awaits: `context` here belongs to
+                            // the modal bottom sheet, which the user CAN dismiss
+                            // while the request is in flight, so the `mounted`
+                            // check below (which guards the State, not this
+                            // context) is not enough on its own.
+                            final messenger = ScaffoldMessenger.of(context);
 
-                        // Toggle while the sheet is definitely still alive, so
-                        // nothing has to touch `setSheetState` after the await
-                        // (that throws if the sheet was closed meanwhile).
-                        setState(() {
-                          _notificationsEnabled[point.id] = !isNotifying;
-                        });
-                        setSheetState(() {});
+                            // Toggle while the sheet is definitely still alive, so
+                            // nothing has to touch `setSheetState` after the await
+                            // (that throws if the sheet was closed meanwhile).
+                            setState(() {
+                              _notificationsEnabled[point.id] = !isNotifying;
+                            });
+                            setSheetState(() {});
 
-                        try {
-                          if (!isNotifying) {
-                            // Gate like profile_screen does: arming an alert
-                            // the OS will never deliver leaves a persisted
-                            // row and a green "you'll be notified" the
-                            // student cannot trust.
-                            if (!await NotificationService()
-                                .ensurePermission()) {
-                              debugPrint(
-                                '[map] notification permission denied by the '
-                                'OS - not subscribing to stop ${point.id}',
-                              );
+                            try {
+                              if (!isNotifying) {
+                                // Gate like profile_screen does: arming an alert
+                                // the OS will never deliver leaves a persisted
+                                // row and a green "you'll be notified" the
+                                // student cannot trust.
+                                if (!await NotificationService()
+                                    .ensurePermission()) {
+                                  debugPrint(
+                                    '[map] notification permission denied by the '
+                                    'OS - not subscribing to stop ${point.id}',
+                                  );
+                                  if (mounted) {
+                                    setState(() {
+                                      _notificationsEnabled[point.id] = false;
+                                    });
+                                  }
+                                  if (context.mounted) {
+                                    setSheetState(() {});
+                                  }
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Notifications are blocked — enable them '
+                                        'for this app in system settings.',
+                                      ),
+                                      backgroundColor: Colors.red,
+                                    ),
+                                  );
+                                  return;
+                                }
+                                await _service.subscribeToStopNotifications(
+                                  point.id,
+                                  routeId: widget.route.id,
+                                );
+                              } else {
+                                await _service.unsubscribeFromStopNotifications(
+                                  point.id,
+                                );
+                              }
+                            } catch (e) {
+                              // Undo the optimistic toggle - and repaint the open
+                              // sheet: a modal sheet is its own route and does NOT
+                              // rebuild from the parent's setState, so without this
+                              // the button kept showing the failed state ("Notify
+                              // On" for an alert that was never armed). The
+                              // `context.mounted` guard covers the sheet having
+                              // been dismissed mid-request - calling a dead
+                              // builder's setSheetState asserts.
                               if (mounted) {
                                 setState(() {
-                                  _notificationsEnabled[point.id] = false;
+                                  _notificationsEnabled[point.id] = isNotifying;
                                 });
                               }
                               if (context.mounted) {
                                 setSheetState(() {});
                               }
+                              debugPrint(
+                                '[map] stop notification toggle failed: $e',
+                              );
                               messenger.showSnackBar(
                                 const SnackBar(
                                   content: Text(
-                                    'Notifications are blocked — enable them '
-                                    'for this app in system settings.',
+                                    'Could not update notifications. Please try again.',
                                   ),
                                   backgroundColor: Colors.red,
                                 ),
                               );
                               return;
                             }
-                            await _service.subscribeToStopNotifications(
-                              point.id,
-                              routeId: widget.route.id,
-                            );
-                          } else {
-                            await _service.unsubscribeFromStopNotifications(
-                              point.id,
-                            );
-                          }
-                        } catch (e) {
-                          // Undo the optimistic toggle - and repaint the open
-                          // sheet: a modal sheet is its own route and does NOT
-                          // rebuild from the parent's setState, so without this
-                          // the button kept showing the failed state ("Notify
-                          // On" for an alert that was never armed). The
-                          // `context.mounted` guard covers the sheet having
-                          // been dismissed mid-request - calling a dead
-                          // builder's setSheetState asserts.
-                          if (mounted) {
-                            setState(() {
-                              _notificationsEnabled[point.id] = isNotifying;
-                            });
-                          }
-                          if (context.mounted) {
-                            setSheetState(() {});
-                          }
-                          debugPrint('[map] stop notification toggle failed: $e');
-                          messenger.showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'Could not update notifications. Please try again.',
-                              ),
-                              backgroundColor: Colors.red,
-                            ),
-                          );
-                          return;
-                        }
 
-                        messenger.showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              isNotifying
-                                  ? '🔕 Notifications turned off'
-                                  : '🔔 You\'ll be notified when bus approaches',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
+                            messenger.showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  isNotifying
+                                      ? '🔕 Notifications turned off'
+                                      : '🔔 You\'ll be notified when bus approaches',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                duration: const Duration(seconds: 2),
+                                backgroundColor: isNotifying
+                                    ? Colors.grey
+                                    : Colors.green,
                               ),
-                            ),
-                            duration: const Duration(seconds: 2),
-                            backgroundColor: isNotifying
-                                ? Colors.grey
-                                : Colors.green,
+                            );
+                          },
+                          icon: Icon(
+                            isNotifying
+                                ? Icons.notifications_active
+                                : Icons.notifications_none,
                           ),
-                        );
-                      },
-                      icon: Icon(
-                        isNotifying
-                            ? Icons.notifications_active
-                            : Icons.notifications_none,
-                      ),
-                      label: Text(isNotifying ? 'Notify On' : 'Notify Me'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: isNotifying
-                            ? Colors.green
-                            : Colors.blue,
-                        foregroundColor: Colors.white,
-                        minimumSize: const Size(double.infinity, 50),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-
-                    // In-app turn-by-turn navigation to this stop.
-                    ElevatedButton.icon(
-                      onPressed: () {
-                        Navigator.pop(context);
-                        _startNavigation(point);
-                      },
-                      icon: const Icon(Icons.navigation),
-                      label: const Text('Navigate here'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.blue,
-                        foregroundColor: Colors.white,
-                        minimumSize: const Size(double.infinity, 50),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-
-                    // Remember this as the student's regular stop: next open
-                    // jumps straight here and the approach alert is armed.
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        Navigator.pop(context);
-                        _setMyStop(point);
-                      },
-                      icon: const Icon(Icons.star_border),
-                      label: const Text('Set as my stop'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(double.infinity, 48),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-
-                    // Action buttons
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () {
-                              Navigator.pop(context);
-                              _getDirections(point);
-                            },
-                            icon: const Icon(Icons.directions),
-                            label: const Text('Directions'),
+                          label: Text(isNotifying ? 'Notify On' : 'Notify Me'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: isNotifying
+                                ? Colors.green
+                                : Colors.blue,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size(double.infinity, 50),
                           ),
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: () {
-                              Navigator.pop(context);
-                              _centerOnStop(point);
-                            },
-                            icon: const Icon(Icons.center_focus_strong),
-                            label: const Text('Center Map'),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.blue,
-                              foregroundColor: Colors.white,
-                            ),
+                        const SizedBox(height: 8),
+
+                        // In-app turn-by-turn navigation to this stop.
+                        ElevatedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(context);
+                            _startNavigation(point);
+                          },
+                          icon: const Icon(Icons.navigation),
+                          label: const Text('Navigate here'),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.blue,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size(double.infinity, 50),
                           ),
+                        ),
+                        const SizedBox(height: 8),
+
+                        // Remember this as the student's regular stop: next open
+                        // jumps straight here and the approach alert is armed.
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(context);
+                            _setMyStop(point);
+                          },
+                          icon: const Icon(Icons.star_border),
+                          label: const Text('Set as my stop'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(double.infinity, 48),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+
+                        // Action buttons
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  _getDirections(point);
+                                },
+                                icon: const Icon(Icons.directions),
+                                label: const Text('Directions'),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  _centerOnStop(point);
+                                },
+                                icon: const Icon(Icons.center_focus_strong),
+                                label: const Text('Center Map'),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.blue,
+                                  foregroundColor: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-            );
+                  ),
+                );
               },
             );
           },
@@ -2399,9 +2541,7 @@ class _MapScreenState extends State<MapScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Could not open directions - is a maps app installed?',
-          ),
+          content: Text('Could not open directions - is a maps app installed?'),
           backgroundColor: Colors.red,
         ),
       );
@@ -2455,10 +2595,7 @@ class _MapScreenState extends State<MapScreen> {
     // Google's newLatLngBounds(bounds, 50) -> CameraFit with 50px padding.
     _mapController.fitCamera(
       CameraFit.bounds(
-        bounds: LatLngBounds(
-          LatLng(minLat, minLng),
-          LatLng(maxLat, maxLng),
-        ),
+        bounds: LatLngBounds(LatLng(minLat, minLng), LatLng(maxLat, maxLng)),
         padding: const EdgeInsets.all(50),
         // Never zoom past the tile server's max on a pathologically tight
         // bounds (all stops nearly coincident but not identical).
@@ -2483,10 +2620,7 @@ class _MapScreenState extends State<MapScreen> {
               widget.route.routeName,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-              ),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
             Text(
               '${_buses.length} ${_buses.length == 1 ? 'bus' : 'buses'} • '
@@ -2600,307 +2734,509 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
             )
-          : Stack(
-              children: [
-                FlutterMap(
-                  mapController: _mapController,
-                  options: MapOptions(
-                    initialCenter: widget.pickupPoints.isNotEmpty
-                        ? LatLng(
-                            widget.pickupPoints[0].latitude,
-                            widget.pickupPoints[0].longitude,
-                          )
-                        : _larkanaCenter,
-                    initialZoom: 13,
-                    // Enables _mapReady. The controller throws if used before
-                    // the map has rendered at least once.
-                    onMapReady: () {
-                      if (mounted) {
-                        setState(() => _mapReady = true);
-                        // Frame THIS route's own stop bounds instead of a
-                        // fixed zoom-13 view: each route opens showing its
-                        // whole path (nothing cropped at the edge) and looks
-                        // distinct from the others at first glance. A saved
-                        // "my stop" overrides that to open on the stop the
-                        // student actually waits at.
-                        final focusId = widget.initialFocusStopId;
-                        PickupPoint? focus;
-                        if (focusId != null) {
-                          focus = widget.pickupPoints
-                              .where((p) => p.id == focusId)
-                              .firstOrNull;
-                        }
-                        if (focus != null) {
-                          _centerOnStop(focus);
-                        } else {
-                          _zoomToFitAllStops();
-                        }
-                      }
-                    },
-                    onPositionChanged: (camera, hasGesture) {
-                      // A manual pan/pinch takes priority: keep-following
-                      // would snap the map straight back on the next event.
-                      if (hasGesture && _followBus) {
-                        setState(() => _followBus = false);
-                      }
-                    },
-                    // Heading icons are drawn in screen space; letting the
-                    // map rotate would point them off by the camera angle.
-                    interactionOptions: const InteractionOptions(
-                      flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
-                    ),
-                  ),
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final compactWidth = constraints.maxWidth < 360;
+                final compactHeight = constraints.maxHeight < 680;
+                final overlayPadding = compactWidth ? 12.0 : 16.0;
+                final fabRight = compactWidth ? 12.0 : 16.0;
+                final fabBottom = compactHeight ? 72.0 : 88.0;
+                final etaBottom = compactHeight ? 12.0 : 20.0;
+                final etaRight = _myPosition != null
+                    ? (compactWidth ? 72.0 : 80.0)
+                    : overlayPadding;
+                final legendBottom = compactHeight ? 16.0 : 140.0;
+
+                return Stack(
                   children: [
-                    // OpenStreetMap: no API key, no billing account. OSM's tile
-                    // usage policy requires an identifying User-Agent and
-                    // visible attribution, both provided below.
-                    TileLayer(
-                      urlTemplate:
-                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName:
-                          'com.example.university_point_locator',
-                    ),
-                    PolylineLayer(polylines: _polylines),
-                    MarkerLayer(
-                      markers: [
-                        ..._pickupMarkers,
-                        ..._busMarkers,
-                        ..._myLocationMarkers,
+                    FlutterMap(
+                      mapController: _mapController,
+                      options: MapOptions(
+                        initialCenter: widget.pickupPoints.isNotEmpty
+                            ? LatLng(
+                                widget.pickupPoints[0].latitude,
+                                widget.pickupPoints[0].longitude,
+                              )
+                            : _larkanaCenter,
+                        initialZoom: 13,
+                        // Enables _mapReady. The controller throws if used before
+                        // the map has rendered at least once.
+                        onMapReady: () {
+                          if (mounted) {
+                            setState(() => _mapReady = true);
+                            // Frame THIS route's own stop bounds instead of a
+                            // fixed zoom-13 view: each route opens showing its
+                            // whole path (nothing cropped at the edge) and looks
+                            // distinct from the others at first glance. A saved
+                            // "my stop" overrides that to open on the stop the
+                            // student actually waits at.
+                            final focusId = widget.initialFocusStopId;
+                            PickupPoint? focus;
+                            if (focusId != null) {
+                              focus = widget.pickupPoints
+                                  .where((p) => p.id == focusId)
+                                  .firstOrNull;
+                            }
+                            if (focus != null) {
+                              _centerOnStop(focus);
+                            } else {
+                              _zoomToFitAllStops();
+                            }
+                          }
+                        },
+                        onPositionChanged: (camera, hasGesture) {
+                          // A manual pan/pinch takes priority: keep-following
+                          // would snap the map straight back on the next event.
+                          if (hasGesture && _followBus) {
+                            setState(() => _followBus = false);
+                          }
+                        },
+                        // Heading icons are drawn in screen space; letting the
+                        // map rotate would point them off by the camera angle.
+                        interactionOptions: const InteractionOptions(
+                          flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+                        ),
+                      ),
+                      children: [
+                        // OpenStreetMap: no API key, no billing account. OSM's tile
+                        // usage policy requires an identifying User-Agent and
+                        // visible attribution, both provided below.
+                        TileLayer(
+                          urlTemplate:
+                              'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                          userAgentPackageName:
+                              'com.example.university_point_locator',
+                        ),
+                        PolylineLayer(polylines: _polylines),
+                        MarkerLayer(
+                          markers: [
+                            ..._pickupMarkers,
+                            ..._busMarkers,
+                            ..._myLocationMarkers,
+                          ],
+                        ),
+                        const SimpleAttributionWidget(
+                          source: Text('OpenStreetMap contributors'),
+                        ),
                       ],
                     ),
-                    const SimpleAttributionWidget(
-                      source: Text('OpenStreetMap contributors'),
-                    ),
-                  ],
-                ),
 
-                // Turn-by-turn guidance card
-                if (_navigating || _navRouting)
-                  Positioned(
-                    // Clear of the offline strip when both are showing.
-                    top: _offlineMode ? 36 : 12,
-                    left: 16,
-                    right: 16,
-                    child: _buildNavigationBanner(),
-                  ),
-
-                // Offline banner: an honest "stale, not live" label whenever
-                // the map is rendering cached bus fixes instead of the feed.
-                if (_offlineMode && _offlineSnapshotAt != null)
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: Material(
-                      color: Colors.orange.shade800,
-                      child: SafeArea(
-                        bottom: false,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            children: [
-                              const Icon(
-                                Icons.cloud_off,
-                                color: Colors.white,
-                                size: 16,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Offline - showing last position '
-                                  '${_formatAge(_offlineSnapshotAt!)}',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12,
+                    // Top stack — ONE column for every overlay bar (offline
+                    // strip, turn-by-turn card, bus-problem alert). Separate
+                    // Positioneds had to guess each other's heights to avoid
+                    // overlap; a stack cannot overlap, and each new bar just
+                    // flows below the one above it.
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Offline banner: an honest "stale, not live" label
+                          // whenever the map renders cached fixes, not the feed.
+                          if (_offlineMode && _offlineSnapshotAt != null)
+                            Material(
+                              color: Colors.orange.shade800,
+                              child: SafeArea(
+                                bottom: false,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.cloud_off,
+                                        color: Colors.white,
+                                        size: 16,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          'Offline - showing last position '
+                                          '${_formatAge(_offlineSnapshotAt!)}',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
-                            ],
-                          ),
-                        ),
+                            ),
+
+                          // Turn-by-turn guidance card
+                          if (_navigating || _navRouting)
+                            Padding(
+                              // Clear of the offline strip when both show.
+                              padding: EdgeInsets.fromLTRB(
+                                16,
+                                (_offlineMode && _offlineSnapshotAt != null)
+                                    ? 4
+                                    : 12,
+                                16,
+                                0,
+                              ),
+                              child: _buildNavigationBanner(),
+                            ),
+
+                          // Driver-reported bus problem (Fuel Empty / Bus
+                          // Fault) on this route — the student's alert bar.
+                          if (_showIssueBanner)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                              child: _buildBusIssueBanner(),
+                            ),
+                        ],
                       ),
                     ),
-                  ),
 
-                // Bus count indicator (drops below the banner while guiding,
-                // or below the offline strip when showing cached fixes)
-                Positioned(
-                  // The guidance banner is ~120 dp tall (a column of two
-                  // 48 dp icon buttons), so the old 96 put the pill straight
-                  // over its lower half - covering the "End navigation"
-                  // button on every navigating screen. Sit 4 dp under the
-                  // banner's real bottom edge instead.
-                  top: (_navigating || _navRouting)
-                      ? ((_offlineMode ? 36 : 12) + 124)
-                      : (_offlineMode ? 40 : 16),
-                  right: 16,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(20),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.1),
-                          blurRadius: 4,
-                          offset: const Offset(0, 2),
+                    // Bus count indicator (drops below the banner while guiding,
+                    // or below the offline strip when showing cached fixes)
+                    Positioned(
+                      // The guidance banner is ~120 dp tall (a column of two
+                      // 48 dp icon buttons), so the old 96 put the pill straight
+                      // over its lower half - covering the "End navigation"
+                      // button on every navigating screen. Sit 4 dp under the
+                      // banner's real bottom edge instead.
+                      top: (_navigating || _navRouting)
+                          ? ((_offlineMode ? 36 : 12) + 124)
+                          : (_offlineMode ? 40 : 16),
+                      right: 16,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
                         ),
-                      ],
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 10,
-                          height: 10,
-                          decoration: BoxDecoration(
-                            color: _busLocations.any((b) => b.speed > 2)
-                                ? Colors.green
-                                : Colors.orange,
-                            shape: BoxShape.circle,
-                          ),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.1),
+                              blurRadius: 4,
+                              offset: const Offset(0, 2),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '${_busLocations.length} active',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // ETA info card. The SOS button now lives in the app bar, so
-                // this card can span the full width (left/right 16). The text
-                // is capped at two lines so a long stop name cannot grow the
-                // card over the legend at bottom:100.
-                if (_etaInfo.isNotEmpty)
-                  Positioned(
-                    bottom: 20,
-                    left: 16,
-                    // Clear of the re-centre FAB (bottom 88..136, right 16):
-                    // full-width here let a 2-line ETA card slide under the
-                    // FAB, which then covered the text tail.
-                    right: _myPosition != null ? 80 : 16,
-                    child: Card(
-                      elevation: 4,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
                         child: Row(
                           children: [
                             Container(
-                              padding: const EdgeInsets.all(8),
+                              width: 10,
+                              height: 10,
                               decoration: BoxDecoration(
-                                color: Colors.blue[50],
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Icon(
-                                Icons.access_time,
-                                color: Colors.blue,
-                                size: 20,
+                                color: _busLocations.any((b) => b.speed > 2)
+                                    ? Colors.green
+                                    : Colors.orange,
+                                shape: BoxShape.circle,
                               ),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    'Live Tracking',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: Colors.grey,
-                                    ),
-                                  ),
-                                  Text(
-                                    _etaInfo,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
+                            const SizedBox(width: 6),
+                            Text(
+                              '${_busLocations.length} active',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
                               ),
                             ),
                           ],
                         ),
                       ),
                     ),
-                  ),
 
-                // Re-centre on the blue dot. Without this the dot can sit
-                // outside the viewport - the map opens framed on the first
-                // stop, which is rarely where the user is standing. Disabled
-                // (greyed, non-tappable) until a first fix arrives.
-                if (_myPosition != null)
-                  Positioned(
-                    bottom: 88,
-                    right: 16,
-                    child: FloatingActionButton.small(
-                      // Two FABs on one route need distinct hero tags or the
-                      // navigator asserts on a duplicate hero.
-                      heroTag: 'recenterOnMe',
-                      backgroundColor: Colors.white,
-                      foregroundColor: Colors.blue,
-                      // Icon-only FAB: the tooltip doubles as its
-                      // accessibility label.
-                      tooltip: 'Center on my location',
-                      onPressed: () {
-                        if (!_mapReady) return;
-                        final pos = _myPosition!;
-                        _mapController.move(
-                          LatLng(pos.latitude, pos.longitude),
-                          // Never zoom out to reach the dot.
-                          math.max(_mapController.camera.zoom, 16.0),
-                        );
-                      },
-                      child: const Icon(Icons.my_location),
-                    ),
-                  ),
-
-                // Legend. 140 (not 100): a 2-line ETA card's top edge reaches
-                // ~120 from the bottom, so the old position was grazed by the
-                // card whenever the stop name wrapped.
-                Positioned(
-                  bottom: 140,
-                  left: 16,
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(8),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.1),
-                          blurRadius: 4,
+                    // ETA info card. The SOS button now lives in the app bar, so
+                    // this card can span the full width (left/right 16). The text
+                    // is capped at two lines so a long stop name cannot grow the
+                    // card over the legend at bottom:100.
+                    if (_etaInfo.isNotEmpty)
+                      Positioned(
+                        bottom: etaBottom,
+                        left: overlayPadding,
+                        // Keep the ETA card clear of the re-centre FAB while using
+                        // a compact layout on small phones and a wider layout on
+                        // tablets.
+                        right: etaRight,
+                        child: Card(
+                          elevation: 4,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: Colors.blue[50],
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Icon(
+                                    Icons.access_time,
+                                    color: Colors.blue,
+                                    size: 20,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        'Live Tracking',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.grey,
+                                        ),
+                                      ),
+                                      Text(
+                                        _etaInfo,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
-                      ],
+                      ),
+
+                    // Re-centre on the blue dot. Without this the dot can sit
+                    // outside the viewport - the map opens framed on the first
+                    // stop, which is rarely where the user is standing. Disabled
+                    // (greyed, non-tappable) until a first fix arrives.
+                    if (_myPosition != null)
+                      Positioned(
+                        bottom: fabBottom,
+                        right: fabRight,
+                        child: FloatingActionButton.small(
+                          // Two FABs on one route need distinct hero tags or the
+                          // navigator asserts on a duplicate hero.
+                          heroTag: 'recenterOnMe',
+                          backgroundColor: Colors.white,
+                          foregroundColor: Colors.blue,
+                          // Icon-only FAB: the tooltip doubles as its
+                          // accessibility label.
+                          tooltip: 'Center on my location',
+                          onPressed: () {
+                            if (!_mapReady) return;
+                            final pos = _myPosition!;
+                            _mapController.move(
+                              LatLng(pos.latitude, pos.longitude),
+                              // Never zoom out to reach the dot.
+                              math.max(_mapController.camera.zoom, 16.0),
+                            );
+                          },
+                          child: const Icon(Icons.my_location),
+                        ),
+                      ),
+
+                    // Legend. 140 (not 100): a 2-line ETA card's top edge reaches
+                    // ~120 from the bottom, so the old position was grazed by the
+                    // card whenever the stop name wrapped.
+                    Positioned(
+                      bottom: legendBottom,
+                      left: overlayPadding,
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(8),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.1),
+                              blurRadius: 4,
+                            ),
+                          ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildLegendItem('First stop', Colors.green),
+                            _buildLegendItem('Intermediate', Colors.blue),
+                            _buildLegendItem('Last stop', Colors.red),
+                            _buildLegendItem('Moving bus', Colors.cyan),
+                            _buildLegendItem('Stopped bus', Colors.purple),
+                          ],
+                        ),
+                      ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildLegendItem('First stop', Colors.green),
-                        _buildLegendItem('Intermediate', Colors.blue),
-                        _buildLegendItem('Last stop', Colors.red),
-                        _buildLegendItem('Moving bus', Colors.cyan),
-                        _buildLegendItem('Stopped bus', Colors.purple),
-                      ],
-                    ),
+                  ],
+                );
+              },
+            ),
+    );
+  }
+
+  /// Whether the bus-problem banner has a report the student has not
+  /// dismissed yet — a closed banner stays closed, a NEW report (id not
+  /// in the dismissed set) re-arms it without any extra wiring.
+  bool get _showIssueBanner => _activeBusIssues.any(
+        (row) => !_dismissedIssueIds.contains((row['id'] as num?)?.toInt()),
+      );
+
+  /// Red alert bar for driver-reported bus problems on this route — the
+  /// student's at-a-glance copy of the admin's live feed. Tap opens the
+  /// detail sheet; X hides the bar until a new report arrives.
+  Widget _buildBusIssueBanner() {
+    final hasFuel =
+        _activeBusIssues.any((row) => row['issue_type'] == 'fuel_empty');
+    final busLabels = _activeBusIssues
+        .map((row) => (row['bus_number'] as String? ?? '').trim())
+        .where((label) => label.isNotEmpty)
+        .toSet()
+        .join(', ');
+    final count = _activeBusIssues.length;
+    final headline = hasFuel ? 'Fuel Empty on your route' : 'Bus Fault on your route';
+    final detail = count > 1
+        ? '$count active reports'
+        : busLabels.isNotEmpty
+            ? 'Bus $busLabels — driver reported'
+            : 'Driver reported a problem';
+
+    return Material(
+      color: Colors.red.shade800,
+      child: InkWell(
+        onTap: () => unawaited(_showBusIssueSheet()),
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(
+                  hasFuel ? Icons.local_gas_station : Icons.build,
+                  color: Colors.white,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        headline,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        '$detail — tap for details',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                   ),
+                ),
+                IconButton(
+                  onPressed: () => setState(() {
+                    for (final row in _activeBusIssues) {
+                      final id = (row['id'] as num?)?.toInt();
+                      if (id != null) _dismissedIssueIds.add(id);
+                    }
+                  }),
+                  icon: const Icon(Icons.close, color: Colors.white, size: 18),
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Hide until a new report',
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Full list of the active reports behind the banner: bus, type and
+  /// report age straight from `bus_issues` (the row is already route-
+  /// matched). Opening it counts as reading — the ids are marked
+  /// dismissed so the bar clears, but a new report re-arms it.
+  Future<void> _showBusIssueSheet() async {
+    setState(() {
+      for (final row in _activeBusIssues) {
+        final id = (row['id'] as num?)?.toInt();
+        if (id != null) _dismissedIssueIds.add(id);
+      }
+    });
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          shrinkWrap: true,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.warning_amber, color: Colors.red),
+                SizedBox(width: 8),
+                Text(
+                  'Active bus problems on this route',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            for (final row in _activeBusIssues) _buildIssueTile(row),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// One report row: type icon, bus label, and the server-clock age so a
+  /// wrong device clock cannot skew "reported 5m ago".
+  Widget _buildIssueTile(Map<String, dynamic> row) {
+    final isFuel = row['issue_type'] == 'fuel_empty';
+    final number = (row['bus_number'] as String? ?? '').trim();
+    final busLabel = number.isEmpty ? 'Bus on this route' : 'Bus $number';
+    DateTime? reportedAt;
+    final rawCreatedAt = row['created_at'];
+    if (rawCreatedAt is String) {
+      reportedAt = DateTime.tryParse(rawCreatedAt);
+    }
+    return ListTile(
+      leading: Icon(
+        isFuel ? Icons.local_gas_station : Icons.build,
+        color: isFuel ? Colors.red : Colors.orange.shade800,
+      ),
+      title: Text(isFuel ? 'Fuel Empty — $busLabel' : 'Bus Fault — $busLabel'),
+      subtitle: Text(
+        reportedAt == null
+            ? 'Reported by the driver'
+            : 'Reported ${_formatAge(reportedAt)} by the driver',
+      ),
+      trailing: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: Colors.red.shade50,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Text(
+          'ACTIVE',
+          style: TextStyle(
+            color: Colors.red,
+            fontSize: 11,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
     );
   }
 
@@ -2935,80 +3271,80 @@ class _MapScreenState extends State<MapScreen> {
           valueListenable: _busRevision,
           builder: (context, _, _) {
             return Container(
-          padding: const EdgeInsets.all(20),
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.7,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'All Stops',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              padding: const EdgeInsets.all(20),
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(context).size.height * 0.7,
               ),
-              const SizedBox(height: 16),
-              Flexible(
-                // Flexible rather than Expanded: the sheet grows with the stop
-                // list but is capped at the container's 70% height (scrollable
-                // beyond it). Expanded force-stretched it to the full 70% even
-                // when only three stops were listed.
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: widget.pickupPoints.length,
-                  separatorBuilder: (_, _) => const Divider(),
-                  itemBuilder: (context, index) {
-                    final point = widget.pickupPoints[index];
-                    final isFirst = index == 0;
-                    final isLast = index == widget.pickupPoints.length - 1;
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'All Stops',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 16),
+                  Flexible(
+                    // Flexible rather than Expanded: the sheet grows with the stop
+                    // list but is capped at the container's 70% height (scrollable
+                    // beyond it). Expanded force-stretched it to the full 70% even
+                    // when only three stops were listed.
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: widget.pickupPoints.length,
+                      separatorBuilder: (_, _) => const Divider(),
+                      itemBuilder: (context, index) {
+                        final point = widget.pickupPoints[index];
+                        final isFirst = index == 0;
+                        final isLast = index == widget.pickupPoints.length - 1;
 
-                    // Calculate ETA for this stop
-                    final eta = _calculateETA(point);
+                        // Calculate ETA for this stop
+                        final eta = _calculateETA(point);
 
-                    return ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: isFirst
-                            ? Colors.green[100]
-                            : isLast
-                            ? Colors.red[100]
-                            : Colors.blue[100],
-                        child: Text(
-                          '${point.orderIndex}',
-                          style: TextStyle(
-                            color: isFirst
-                                ? Colors.green
+                        return ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: isFirst
+                                ? Colors.green[100]
                                 : isLast
-                                ? Colors.red
-                                : Colors.blue,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                      title: Text(point.pointName),
-                      subtitle: Text(
-                        point.landmark ?? '',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: eta != null
-                          ? Chip(
-                              label: Text(eta == 0 ? 'Here' : '$eta min'),
-                              backgroundColor: Colors.blue[50],
-                              labelStyle: const TextStyle(
-                                color: Colors.blue,
+                                ? Colors.red[100]
+                                : Colors.blue[100],
+                            child: Text(
+                              '${point.orderIndex}',
+                              style: TextStyle(
+                                color: isFirst
+                                    ? Colors.green
+                                    : isLast
+                                    ? Colors.red
+                                    : Colors.blue,
                                 fontWeight: FontWeight.bold,
                               ),
-                            )
-                          : const Icon(Icons.arrow_forward_ios, size: 16),
-                      onTap: () {
-                        Navigator.pop(context);
-                        _centerOnStop(point);
+                            ),
+                          ),
+                          title: Text(point.pointName),
+                          subtitle: Text(
+                            point.landmark ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: eta != null
+                              ? Chip(
+                                  label: Text(eta == 0 ? 'Here' : '$eta min'),
+                                  backgroundColor: Colors.blue[50],
+                                  labelStyle: const TextStyle(
+                                    color: Colors.blue,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                )
+                              : const Icon(Icons.arrow_forward_ios, size: 16),
+                          onTap: () {
+                            Navigator.pop(context);
+                            _centerOnStop(point);
+                          },
+                        );
                       },
-                    );
-                  },
-                ),
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
             );
           },
         );

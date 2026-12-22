@@ -293,4 +293,81 @@ class NotificationService {
       debugPrint('[notif] sos show failed: $e');
     }
   }
+
+  /// Stable notification id for a bus-issue report: derived from the row's
+  /// primary key so the same report updates/cancels its own notification
+  /// instead of stacking a second one. The 7 000 000 base keeps it clear
+  /// of the arrival scheme (stopId * 1000 + busId, which lands under
+  /// ~7 000 000 for any realistic stop id) and the fixed SOS id (999).
+  static int busIssueNotificationId(int issueId) => 7000000 + issueId;
+
+  /// Driver-reported bus problem (Fuel Empty / Bus Fault) — the student's
+  /// copy of the admin's live-alert feed. Own channel so a student can mute
+  /// bus problems without silencing SOS, mirroring showSOSNotification's
+  /// platform guard (fire-and-forget from map_screen must not throw on web).
+  Future<void> showBusIssueNotification({
+    required int issueId,
+    required bool isFuelEmpty,
+    required String busNumber,
+  }) async {
+    if (!_supportedPlatform) return;
+    // The bus_number snapshot can be empty (bus deleted after the report:
+    // bus_id SET NULL), and both strings must still read as sentences.
+    final hasBus = busNumber.isNotEmpty;
+    final title = !hasBus
+        ? (isFuelEmpty ? '⛽ Fuel Empty on your route' : '⚠️ Bus Fault on your route')
+        : (isFuelEmpty
+            ? '⛽ Fuel Empty — Bus $busNumber'
+            : '⚠️ Bus Fault — Bus $busNumber');
+    final body = !hasBus
+        ? (isFuelEmpty
+            ? 'The driver reported a bus on your route out of fuel. '
+                'Expect delays — check the map for alternatives.'
+            : 'The driver reported a problem with a bus on your route. '
+                'Expect delays — check the map for updates.')
+        : (isFuelEmpty
+            ? 'The driver reported Bus $busNumber out of fuel on your route. '
+                'Expect delays — check the map for alternatives.'
+            : 'The driver reported a problem with Bus $busNumber on your route. '
+                'Expect delays — check the map for updates.');
+    final androidDetails = AndroidNotificationDetails(
+      'bus_issue_alerts',
+      'Bus Problem Alerts',
+      channelDescription:
+          'Driver-reported fuel and fault problems on your route',
+      importance: Importance.high,
+      priority: Priority.high,
+      playSound: true,
+      icon: '@mipmap/ic_launcher',
+    );
+    const iosDetails = DarwinNotificationDetails();
+    final details = NotificationDetails(
+      android: androidDetails,
+      iOS: iosDetails,
+    );
+
+    try {
+      await _plugin.show(
+        busIssueNotificationId(issueId),
+        title,
+        body,
+        details,
+        payload: '{"issue_id":$issueId}',
+      );
+    } catch (e) {
+      debugPrint('[notif] bus-issue show failed: $e');
+    }
+  }
+
+  /// Drops a bus-issue notification once the report is resolved (or leaves
+  /// the active set) — a stale "out of fuel" in the tray after the admin
+  /// cleared it is worse than no alert at all.
+  Future<void> cancelBusIssueNotification(int issueId) async {
+    if (!_supportedPlatform) return;
+    try {
+      await _plugin.cancel(busIssueNotificationId(issueId));
+    } catch (e) {
+      debugPrint('[notif] bus-issue cancel failed: $e');
+    }
+  }
 }

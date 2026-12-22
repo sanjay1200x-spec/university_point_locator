@@ -644,4 +644,68 @@ class SupabaseService {
       throw Exception('Failed to report bus issue: $e');
     }
   }
+
+  /// Active bus issues that belong to the route [buses] serves — the
+  /// student-facing read behind the map banner and the device notification.
+  ///
+  /// WHY THE MATCH RUNS HERE: `bus_issues` has no `route_id` column. A row
+  /// reaches its route only through its bus — `bus_id` (FK, SET NULL when a
+  /// bus is deleted) or the `bus_number` snapshot taken at report time, so
+  /// both keys match. A row whose bus cannot be attributed to any of
+  /// [buses] is left alone: claiming it for this route would be a guess,
+  /// and the admin's unfiltered feed still shows it. [buses] empty (route
+  /// not loaded yet) returns nothing rather than every row.
+  Future<List<Map<String, dynamic>>> getActiveBusIssuesForRoute({
+    required List<Bus> buses,
+  }) async {
+    if (buses.isEmpty) return const [];
+    try {
+      final rows = await _client
+          .from('bus_issues')
+          .select()
+          .eq('status', 'active')
+          .order('created_at', ascending: false)
+          .limit(50);
+
+      final busIds = <int>{};
+      final busNumbers = <String>{};
+      for (final bus in buses) {
+        busIds.add(bus.id);
+        busNumbers.add(bus.busNumber.trim().toLowerCase());
+      }
+
+      return (rows as List).whereType<Map<String, dynamic>>().where((row) {
+        final id = (row['bus_id'] as num?)?.toInt();
+        final number =
+            (row['bus_number'] as String? ?? '').trim().toLowerCase();
+        return (id != null && busIds.contains(id)) ||
+            (number.isNotEmpty && busNumbers.contains(number));
+      }).toList();
+    } catch (e) {
+      debugPrint('[issues] route issue read failed: $e');
+      return const [];
+    }
+  }
+
+  /// Realtime channel for `bus_issues`, mirroring the admin dashboard's
+  /// subscription: INSERT (a driver just reported) and UPDATE (the admin
+  /// resolved it, or status otherwise changed). RLS scopes the events to
+  /// what this session may read — after the widening in
+  /// supabase_bus_issues.sql, every fuel/fault row reaches a student.
+  ///
+  /// The callback carries no payload on purpose: callers refetch through
+  /// [getActiveBusIssuesForRoute] so the route match lives in exactly one
+  /// place instead of drifting between the event path and the poll path.
+  RealtimeChannel subscribeToBusIssues({required VoidCallback onChanged}) {
+    final channel = _client
+        .channel('bus-issues-feed-${identityHashCode(this)}')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'bus_issues',
+          callback: (_) => onChanged(),
+        )
+        ..subscribe();
+    return channel;
+  }
 }

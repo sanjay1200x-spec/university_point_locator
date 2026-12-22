@@ -106,9 +106,10 @@ Closed items are summarised at the bottom.
   with zero buses refuses Start Trip with a clear message. Matching on
   `driver_id` (a `buses.driver_id` column + migration) remains a separate,
   deliberately unmade decision.
-- [ ] Bottom overlay layout is hard-coded (`bottom:` constants) — restructure
-  with `LayoutBuilder` for tablets/small widths; the ETA card now clears the
-  SOS FAB and is capped at 2 lines, but a full layout pass is still wanted.
+- [x] Bottom overlay layout is now responsive (`LayoutBuilder` + compact
+  sizing) — the map's ETA card, recenter FAB, and legend adapt to narrow
+  screens and tablets without the brittle `bottom:` constants. The ETA card
+  stays clear of the recenter FAB and remains capped at two lines.
 - [ ] AGP 8.11.1 / Gradle 8.14 now BOTH emit "will soon be dropped"
   warnings (Flutter wants AGP ≥ 9.0.1 / Gradle ≥ 9.1.0) — builds still
   succeed; schedule the AGP 9 + Gradle 9 upgrade for right AFTER launch

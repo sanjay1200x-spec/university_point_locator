@@ -29,9 +29,12 @@ StreamSubscription<AuthState>? _authLogSubscription;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Driver trip tracking runs a location-typed foreground service; register
-  // the plugin's isolate port before any screen can start the service.
-  FlutterForegroundTask.initCommunicationPort();
+  // Driver trip tracking runs a location-typed foreground service; the
+  // plugin is Android/iOS-only and throws on web before any screen can
+  // initialize the app.
+  if (!kIsWeb) {
+    FlutterForegroundTask.initCommunicationPort();
+  }
   debugPrint('🚀 Starting app...');
 
   var initialized = false;

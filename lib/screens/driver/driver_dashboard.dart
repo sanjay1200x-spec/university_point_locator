@@ -1331,9 +1331,11 @@ class _DriverDashboardState extends State<DriverDashboard>
           ],
         ),
         content: Text(
-          'Report "$title" to the admin?\n\n'
+          'Report "$title" to the admin and students?\n\n'
           'The admin receives the bus number, your name, the issue type, '
-          'the current GPS location and the reporting time.\n\n'
+          'the current GPS location and the reporting time. Students '
+          'waiting on this route get a notification too, so they can '
+          'plan around the problem instead of waiting in the dark.\n\n'
           'Use it only when $reason.',
         ),
         actions: [
@@ -1360,7 +1362,9 @@ class _DriverDashboardState extends State<DriverDashboard>
   }
 
   /// Sends a Fuel Empty / Bus Fault report into `bus_issues`, the table the
-  /// admin dashboard subscribes to live, and confirms success on screen.
+  /// admin dashboard AND the student map screen subscribe to live (the
+  /// student side notifies the device and banners the route), and confirms
+  /// success on screen.
   Future<void> _submitBusIssue(String issueType) async {
     // Captured before the first await - outlives the route, like in
     // _sendDriverSOS.
@@ -1373,7 +1377,10 @@ class _DriverDashboardState extends State<DriverDashboard>
         DateTime.now().difference(last) < const Duration(seconds: 30)) {
       messenger.showSnackBar(
         const SnackBar(
-          content: Text('You just sent a report - the admin already has it.'),
+          content: Text(
+            'You just sent a report - the admin and students on this '
+            'route already have it.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -1434,8 +1441,9 @@ class _DriverDashboardState extends State<DriverDashboard>
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '$title reported - the admin has been notified with '
-                  'the bus location.',
+                  '$title reported - the admin has it with the bus '
+                  'location, and students on this route have been '
+                  'notified.',
                 ),
               ),
             ],
