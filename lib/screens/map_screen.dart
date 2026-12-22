@@ -1462,6 +1462,24 @@ class _MapScreenState extends State<MapScreen>
     if (!_firstBusUpdateSeen) {
       _announcedLiveBusIds.addAll(fresh);
       _firstBusUpdateSeen = true;
+      // Opening the map while the bus is ALREADY running: not a transition,
+      // but not silence either - a green snackbar says the bus is live
+      // (no tray notification: it would repeat on every open). The arrival
+      // and issue alerts keep their own thresholds.
+      if (fresh.isNotEmpty && mounted) {
+        final first = _buses.where((b) => b.id == fresh.first).firstOrNull;
+        final label = (first == null || first.busNumber.isEmpty)
+            ? 'A bus is live on your route right now'
+            : 'Bus ${first.busNumber} is live on your route right now';
+        debugPrint('[map] ${fresh.length} bus(es) already live on open');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚌 $label'),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
       return;
     }
     _announcedLiveBusIds.addAll(fresh);
