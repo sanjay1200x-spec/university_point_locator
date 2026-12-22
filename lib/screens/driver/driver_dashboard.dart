@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -107,6 +108,25 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// Consecutive failed position inserts; after 5 the driver is warned that
   /// students may be seeing a frozen map.
   int _locationWriteFailures = 0;
+
+  /// Consecutive heartbeat GPS probes that found no fresh fix. After 2 the
+  /// driver is warned that the position being shared is no longer updating
+  /// (the probe gate is what stops a dead GNSS from re-publishing its last
+  /// fix as fresh - see [_startLocationHeartbeat]).
+  int _heartbeatGpsFailures = 0;
+
+  /// Trip id whose endTrip() is currently in flight, if any. A Start tapped
+  /// while End is still awaiting must not fire a SECOND close on the same
+  /// row (two concurrent UPDATEs, contradictory snackbars) - the in-flight
+  /// close owns the row until it resolves.
+  int? _closingTripId;
+
+  /// Durable snapshot of the in-flight trip, written every heartbeat tick.
+  /// Process death (back-press at the root, swipe-away, OOM kill) never
+  /// runs dispose(), so this is the only way the drive's real distance
+  /// survives to the next launch - see [_recoverPersistedTrip].
+  static const String _kPersistTripId = 'driver_open_trip_id';
+  static const String _kPersistTripDistance = 'driver_open_trip_distance_km';
 
   /// Whether Android can still freeze trip tracking (battery optimisation).
   /// Starts `true` (exempt) so no banner flashes before the async check.
@@ -225,6 +245,11 @@ class _DriverDashboardState extends State<DriverDashboard>
     setState(() => _isLoading = true);
 
     try {
+      // Close a trip orphaned by process death (swipe-away, back-press at
+      // the root, OOM) with the distance the heartbeat last persisted -
+      // BEFORE the 12-hour reap below, which can only write NULL distance.
+      // Best-effort: never blocks the dashboard load.
+      await _recoverPersistedTrip();
       // user_metadata is editable in the Supabase dashboard, so 'name' can
       // hold any JSON type; a non-String here used to throw a TypeError on
       // the typed getBusesForDriver call below, which the catch then
@@ -374,15 +399,28 @@ class _DriverDashboardState extends State<DriverDashboard>
 
       for (final row in stale as List) {
         final tripId = row['id'] as int;
-        await Supabase.instance.client
+        final updated = await Supabase.instance.client
             .from('trips')
             .update({
               'status': 'completed',
               // Close at start: stamping "now" would fake a 12-hour drive,
               // and the real end time/distance are genuinely unknown.
               'end_time': row['start_time'] ?? cutoff,
+              // Explicit NULL, not the column's DEFAULT 0: trip_history
+              // renders `distance != null` as "0.0 km", so leaving the
+              // default in place displayed a FABRICATED 0.0 km drive for
+              // every reaped trip - exactly the invention this comment
+              // promises not to make. NULL renders as no distance chip.
+              'distance_km': null,
             })
-            .eq('id', tripId);
+            .eq('id', tripId)
+            .select('id');
+        // Row-verified: a zero-row update (RLS filtered it out) is silent
+        // 204 without .select - the reap must not read as success when it
+        // changed nothing.
+        if ((updated as List).isEmpty) {
+          debugPrint('[driver] reap of trip $tripId affected no rows (RLS?)');
+        }
       }
       if (stale.isNotEmpty) {
         debugPrint('[driver] reaped ${stale.length} stale trip(s)');
@@ -390,6 +428,80 @@ class _DriverDashboardState extends State<DriverDashboard>
     } catch (e) {
       // Housekeeping only - never block or fail the dashboard load.
       debugPrint('[driver] stale-trip reap failed: $e');
+    }
+  }
+
+  /// Writes the durable in-flight-trip snapshot ([tripId] + [distanceKm]).
+  ///
+  /// Called every heartbeat tick (the current trip) and on every failed
+  /// close (the trip that just could not be written). Best-effort: a prefs
+  /// failure must never touch the tracking path.
+  Future<void> _persistTrip(int tripId, double distanceKm) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_kPersistTripId, tripId);
+      await prefs.setDouble(_kPersistTripDistance, distanceKm);
+    } catch (e) {
+      debugPrint('[driver] trip snapshot persist failed: $e');
+    }
+  }
+
+  /// Removes the snapshot. [onlyIfId] guards the superseded-session paths:
+  /// a late close must not wipe the snapshot a NEWER trip just wrote.
+  Future<void> _clearPersistedTrip({int? onlyIfId}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (onlyIfId != null && prefs.getInt(_kPersistTripId) != onlyIfId) {
+        return;
+      }
+      await prefs.remove(_kPersistTripId);
+      await prefs.remove(_kPersistTripDistance);
+    } catch (e) {
+      debugPrint('[driver] trip snapshot clear failed: $e');
+    }
+  }
+
+  /// Closes a trip orphaned by process death using the persisted snapshot.
+  ///
+  /// dispose() never runs when the isolate dies (Android back at the root
+  /// finishes the activity, swipe-away kills it via stopWithTask, OOM does
+  /// the same) - without this the row stayed "active" until the 12-hour
+  /// reap and its real distance was lost (the reap can only write NULL).
+  /// Runs at the top of [_loadDriverData], awaited so it beats the reap to
+  /// the row; never blocks the dashboard load on failure (the snapshot is
+  /// kept and the next load retries).
+  Future<void> _recoverPersistedTrip() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final tripId = prefs.getInt(_kPersistTripId);
+      if (tripId == null) return;
+      final distance = prefs.getDouble(_kPersistTripDistance) ?? 0;
+
+      // Only OURS and still open: a row another session already closed, or
+      // one belonging to a different driver, must not be touched - and the
+      // snapshot is stale either way.
+      final row = await Supabase.instance.client
+          .from('trips')
+          .select('id, status, driver_id')
+          .eq('id', tripId)
+          .maybeSingle();
+      final mine = row != null &&
+          row['driver_id'] == user?.id &&
+          row['status'] == 'active';
+      if (!mine) {
+        await _clearPersistedTrip(onlyIfId: tripId);
+        return;
+      }
+
+      await _service.endTrip(tripId, distance);
+      await _clearPersistedTrip(onlyIfId: tripId);
+      debugPrint(
+        '[driver] recovered orphaned trip $tripId '
+        '(${distance.toStringAsFixed(1)} km) from the persisted snapshot',
+      );
+    } catch (e) {
+      // Keep the snapshot for the next load; housekeeping only.
+      debugPrint('[driver] trip recovery failed: $e');
     }
   }
 
@@ -487,10 +599,12 @@ class _DriverDashboardState extends State<DriverDashboard>
 
   /// Starts the `location`-typed foreground service (best-effort).
   ///
-  /// Failure is logged, never surfaced as a trip error: tracking still works
-  /// while the app is in the foreground - Android only throttles it once
-  /// the screen goes off.
-  Future<void> _startForegroundService() async {
+  /// Returns false when the start failed, so the caller can warn the
+  /// driver: tracking still works while the app is in the foreground, but
+  /// Android throttles it once the screen goes off - without the service
+  /// students would see a frozen marker minutes into the drive and the
+  /// driver would never know why. Never throws, never fails the trip.
+  Future<bool> _startForegroundService() async {
     try {
       final result = await FlutterForegroundTask.startService(
         serviceId: 1101,
@@ -500,10 +614,13 @@ class _DriverDashboardState extends State<DriverDashboard>
       );
       if (result is ServiceRequestFailure) {
         debugPrint('[driver] foreground service start failed: ${result.error}');
+        return false;
       }
+      return true;
     } catch (e) {
       // Never let service bookkeeping fail a trip start.
       debugPrint('[driver] foreground service start skipped: $e');
+      return false;
     }
   }
 
@@ -531,13 +648,20 @@ class _DriverDashboardState extends State<DriverDashboard>
     );
   }
 
-  void _showErrorSnackBar(String message) {
+  void _showErrorSnackBar(String message, {VoidCallback? onRetry}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: Colors.red,
-        duration: const Duration(seconds: 4),
+        duration: Duration(seconds: onRetry != null ? 8 : 4),
+        action: onRetry == null
+            ? null
+            : SnackBarAction(
+                label: 'RETRY',
+                textColor: Colors.white,
+                onPressed: onRetry,
+              ),
       ),
     );
   }
@@ -739,7 +863,11 @@ class _DriverDashboardState extends State<DriverDashboard>
     // distance is lost. Only reachable when !_isTracking with a retained
     // id - i.e. exactly the failed-End state.
     final staleTripId = _currentTripId;
-    if (!_isTracking && staleTripId != null) {
+    if (!_isTracking &&
+        staleTripId != null &&
+        staleTripId != _closingTripId) {
+      // (A close already in flight owns the row - a second concurrent
+      // endTrip would race its UPDATE and stack contradictory snackbars.)
       final staleDistance = _totalDistance;
       unawaited(
         _service.endTrip(staleTripId, staleDistance).catchError((Object e) {
@@ -759,8 +887,9 @@ class _DriverDashboardState extends State<DriverDashboard>
       _pickupCount = 0;
       // Fresh trip starts with a clean failure streak: a streak from the
       // previous trip must not fire the "tracking failing" warning the
-      // moment this one begins.
+      // moment this one begins. Same for the heartbeat's GPS-probe streak.
       _locationWriteFailures = 0;
+      _heartbeatGpsFailures = 0;
       _lastPosition = null;
       // Drop the previous trip's last fix, otherwise the Live Tracking card
       // shows the OLD trip's coordinates until the first new fix arrives.
@@ -846,9 +975,11 @@ class _DriverDashboardState extends State<DriverDashboard>
           },
           onError: (error) {
             // Raw Geolocator internals stay in the log; the driver gets
-            // actionable copy. Deliberately does NOT promise auto-resume:
-            // some location errors kill the stream, and recovery is the
-            // driver's stop/start, not the app's.
+            // actionable copy. The stream itself does not auto-resume -
+            // but the heartbeat's GPS probe keeps trying every tick, so a
+            // transient provider error recovers without a restart while a
+            // dead provider writes NOTHING (no frozen fix published as
+            // fresh) and the probe-failure warning says so.
             debugPrint('[driver] location stream error: $error');
             if (mounted) {
               _showErrorSnackBar(
@@ -860,14 +991,14 @@ class _DriverDashboardState extends State<DriverDashboard>
         );
 
     // The stream alone goes silent while the bus is parked; the heartbeat
-    // pushes the last known fix every ~20 s so the marker (and the map's
-    // 2-minute freshness window) stays alive at a stop.
+    // probes for a fresh fix and pushes it every ~15-45 s so the marker
+    // (and the map's 5-minute freshness window) stays alive at a stop.
     _startLocationHeartbeat(bus);
 
     // Keep the process alive after the screen turns off, otherwise Android
     // 12+ pauses the GPS stream minutes into every real trip and students
     // see a frozen bus.
-    await _startForegroundService();
+    final fgStarted = await _startForegroundService();
     if (!mounted || session != _trackSession) {
       // Superseded while the service was starting. A newer tracking session
       // already owns the running service (its start request resolves to
@@ -875,6 +1006,15 @@ class _DriverDashboardState extends State<DriverDashboard>
       // the "Trip in progress" notification would outlive the trip.
       if (!_isTracking) await _stopForegroundService();
       return;
+    }
+    if (!fgStarted) {
+      // Not a trip error (foreground tracking works), but the driver must
+      // know the screen-off guarantee is gone - otherwise the frozen
+      // marker surfaces hours later with no clue why.
+      _showErrorSnackBar(
+        'Background tracking could not start - keep the screen on during '
+        'the trip or students may see your position freeze.',
+      );
     }
     // Only claim success for a write that actually happened: a failed trip
     // INSERT was already reported above with honest, actionable copy.
@@ -948,20 +1088,30 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// marker (Android delivers no callback at all below the 10 m
   /// `distanceFilter`). Started with the trip, cancelled on stop/dispose,
   /// and never inserts without an active tracking session.
+  ///
+  /// Every re-send is gated on a GENUINELY FRESH fix (see the probe in the
+  /// callback): `bus_locations.timestamp` is server-stamped, so blindly
+  /// re-sending the last fix would refresh its freshness on the students'
+  /// map - a dead GNSS would publish a frozen position as live for the
+  /// rest of the trip and defeat the map's 5-minute staleness gate, the
+  /// only defense against exactly that.
   void _startLocationHeartbeat(Bus bus) {
     _locationHeartbeatTimer?.cancel();
     _locationHeartbeatTimer = Timer.periodic(const Duration(seconds: 20), (
       _,
-    ) {
+    ) async {
       if (!mounted || !_isTracking) return;
       // Rebuild so the trip-duration chip keeps ticking while parked: the
       // only other setState source is the GPS callback, and distanceFilter
       // delivers NOTHING until the bus moves 10 m again - a 10-minute
       // terminal wait froze the readout at the last fix.
       setState(() {});
-      final position = _currentPosition;
-      // No fix yet - nothing honest to send.
-      if (position == null) return;
+      // Durable snapshot so a process death mid-drive can still close this
+      // trip with its real distance on the next launch.
+      final trackedTrip = _currentTripId;
+      if (trackedTrip != null) {
+        unawaited(_persistTrip(trackedTrip, _totalDistance));
+      }
       // A row that just went out is still fresh; don't double-write. The gap
       // is battery-adaptive: once the bus has been parked a couple of
       // minutes, stretch the re-send (fewer identical inserts + radio
@@ -979,7 +1129,68 @@ class _DriverDashboardState extends State<DriverDashboard>
       if (lastSent != null && now.difference(lastSent) < minGap) {
         return;
       }
-      _sendBusLocation(bus, position, _updateStopProgress(position));
+
+      final Position fixToSend;
+      final cached = _currentPosition;
+      if (cached != null &&
+          now.difference(cached.timestamp) < const Duration(seconds: 90)) {
+        // The stream delivered a fix within the last 90 s - already fresh,
+        // no probe needed (the moving-bus path; the stream's own sends
+        // usually beat the gap anyway).
+        fixToSend = cached;
+      } else {
+        // Probe for a genuinely fresh fix. A PARKED bus's GNSS still works
+        // (only the stream's displacement filter is silent), so the
+        // terminal-wait marker keeps refreshing honestly; a DEAD GNSS
+        // (provider off, permission revoked, garage, hardware fault)
+        // fails the probe and NOTHING is written - the map's staleness
+        // gate then greys the marker instead of the app re-publishing the
+        // frozen fix as live with a green "tracking" card.
+        Position? probed;
+        try {
+          probed = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 5),
+          );
+        } catch (e) {
+          debugPrint('[driver] heartbeat GPS probe failed: $e');
+        }
+        // The trip may have ended (or been superseded) during the probe.
+        if (!mounted || !_isTracking) return;
+        if (probed == null) {
+          _heartbeatGpsFailures++;
+          // Two consecutive probe failures (~30-90 s with no fix): warn the
+          // driver instead of letting the green card imply live tracking.
+          if (_heartbeatGpsFailures == 2) {
+            _showErrorSnackBar(
+              'GPS fix lost - students may be seeing your last position. '
+              'Check that location is enabled, then restart tracking.',
+            );
+          }
+          return;
+        }
+        _heartbeatGpsFailures = 0;
+        // The probe can land where the silent stream did not (stream dead
+        // while driving): accrue distance like the stream callback so the
+        // km keep counting instead of freezing too.
+        final prev = _lastPosition;
+        if (prev != null) {
+          final moved = Geolocator.distanceBetween(
+            prev.latitude,
+            prev.longitude,
+            probed.latitude,
+            probed.longitude,
+          );
+          if (moved > 0) _totalDistance += moved / 1000;
+        }
+        setState(() {
+          _currentPosition = probed;
+          _lastPosition = probed;
+        });
+        if (probed.speed > 1.0) _lastMotionAt = DateTime.now();
+        fixToSend = probed;
+      }
+      _sendBusLocation(bus, fixToSend, _updateStopProgress(fixToSend));
     });
   }
 
@@ -1008,6 +1219,10 @@ class _DriverDashboardState extends State<DriverDashboard>
     if (mounted) setState(() => _isTracking = false);
     var tripSaved = false;
     if (tripId != null) {
+      // Claim the row for the duration of the close: a Start tapped while
+      // this await is in flight must not fire a second endTrip on the same
+      // trip (see the stale-close guard in _startTrackingFlow).
+      _closingTripId = tripId;
       try {
         await _service.endTrip(tripId, distanceKm);
         tripSaved = true;
@@ -1016,16 +1231,30 @@ class _DriverDashboardState extends State<DriverDashboard>
         // with no trace at all — the driver was told "Trip ended!" while
         // nothing was written. Raw exception stays in the log.
         debugPrint('[driver] end trip write failed: $e');
+        // Snapshot the failed close with ITS OWN trip id and distance so
+        // the next launch can still recover this drive (the superseded
+        // path below already handed the field to a newer trip).
+        unawaited(_persistTrip(tripId, distanceKm));
       }
+      if (_closingTripId == tripId) _closingTripId = null;
     }
     if (session == _trackSession) {
       // Still the owner: clear OUR stream/service.
       _positionSubscription = null;
       await sub?.cancel();
+      // Trip-scoped fixes: after End the bus may be driven, towed or
+      // parked anywhere, and an emergency report must not present the
+      // trip's last fix as its "current GPS location" - _bestPosition
+      // now re-reads a fresh one instead (see its age gate).
+      _currentPosition = null;
+      _lastPosition = null;
       // Only forget the id when the close actually succeeded: on failure it
       // is kept so dispose()'s retry (fire-and-forget endTrip) can still
       // close the row instead of leaving the trip "active" forever.
-      if (tripSaved) _currentTripId = null;
+      if (tripSaved) {
+        _currentTripId = null;
+        unawaited(_clearPersistedTrip());
+      }
       await _stopForegroundService();
     } else {
       // A newer session took over during the awaits: it cancels the old
@@ -1042,10 +1271,21 @@ class _DriverDashboardState extends State<DriverDashboard>
     if (!mounted) return;
     if (!tripSaved) {
       // Honest failure instead of a fake success: without a closed trip
-      // row there is no recorded duration/distance to report.
-      _showErrorSnackBar(
-        'Drive was not recorded - check your connection and try again.',
-      );
+      // row there is no recorded duration/distance to report. The RETRY
+      // action re-attempts the same close (same row, same distance) - the
+      // snapshot already holds it for the next launch either way.
+      if (tripId != null) {
+        final retryId = tripId;
+        final retryDistance = distanceKm;
+        _showErrorSnackBar(
+          'Drive was not recorded - check your connection and try again.',
+          onRetry: () => unawaited(_retryEndTrip(retryId, retryDistance)),
+        );
+      } else {
+        _showErrorSnackBar(
+          'Drive was not recorded - check your connection and try again.',
+        );
+      }
       return;
     }
     if (startedAt != null) {
@@ -1054,6 +1294,36 @@ class _DriverDashboardState extends State<DriverDashboard>
         'Trip ended! Duration: ${duration.inMinutes} min, Distance: ${distanceKm.toStringAsFixed(1)} km',
       );
     }
+  }
+
+  /// Re-attempts a failed trip close from the RETRY snackbar action.
+  ///
+  /// The row id and distance are the ones the failed close already had -
+  /// nothing is recomputed, so a retry can never write different numbers
+  /// than the attempt it replaces. On success the retained id and the
+  /// persisted snapshot are cleared exactly like a normal End Trip.
+  Future<void> _retryEndTrip(int tripId, double distanceKm) async {
+    if (_closingTripId != null) return; // a close is already in flight
+    _closingTripId = tripId;
+    var saved = false;
+    try {
+      await _service.endTrip(tripId, distanceKm);
+      saved = true;
+    } catch (e) {
+      debugPrint('[driver] retried end trip write failed: $e');
+    }
+    if (_closingTripId == tripId) _closingTripId = null;
+    if (!mounted) return;
+    if (!saved) {
+      _showErrorSnackBar(
+        'Drive was not recorded - check your connection and try again.',
+        onRetry: () => unawaited(_retryEndTrip(tripId, distanceKm)),
+      );
+      return;
+    }
+    if (_currentTripId == tripId) _currentTripId = null;
+    unawaited(_clearPersistedTrip(onlyIfId: tripId));
+    _showSuccessSnackBar('Trip recorded: ${distanceKm.toStringAsFixed(1)} km');
   }
 
   /// Records stop arrivals and works out which stop comes next.
@@ -1143,21 +1413,44 @@ class _DriverDashboardState extends State<DriverDashboard>
 
   /// Best available GPS fix for an emergency report.
   ///
-  /// Live stream (or the heartbeat's cached fix) first, then the OS's
-  /// cached position, then one fresh reading. The stream yields nothing
-  /// while parked at `distanceFilter: 10` and before a trip it has never
-  /// run - relying on it alone would fail exactly when a stationary bus
-  /// needs help. Returns null when location is off or denied; the caller
-  /// decides what honest message that deserves.
+  /// Order: a fresh stream/heartbeat fix (age-gated), then one fresh OS
+  /// reading, then the stale caches as a last resort. The caches used to
+  /// come FIRST with no age test - after End Trip, or on a cold start, an
+  /// hours-old fix was sent to dispatch while every confirmation claimed
+  /// "live location". A parked bus still works: its last fix is recent
+  /// (the heartbeat keeps it so), and when it is not, a stationary GNSS
+  /// read succeeds in seconds. Returns null when location is off or
+  /// denied; the caller decides what honest message that deserves.
   Future<Position?> _bestPosition() async {
     try {
+      const freshWindow = Duration(seconds: 60);
       final cached = _currentPosition ?? _lastPosition;
-      if (cached != null) return cached;
-      final known = await Geolocator.getLastKnownPosition();
-      if (known != null) return known;
-      return await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-      );
+      if (cached != null &&
+          DateTime.now().difference(cached.timestamp) < freshWindow) {
+        return cached;
+      }
+      // Stale or absent: ask for a genuinely fresh fix BEFORE the caches.
+      try {
+        return await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high,
+          timeLimit: const Duration(seconds: 5),
+        );
+      } catch (e) {
+        debugPrint('[driver] fresh GPS read failed: $e');
+      }
+      // Fresh read failed (GNSS dead or denied): an emergency still goes
+      // out with the best position we have rather than nothing at all -
+      // the caller's copy is the fallback's only honesty, so the stale
+      // age is logged for the record.
+      if (cached != null) {
+        debugPrint(
+          '[driver] using stale fix (age '
+          '${DateTime.now().difference(cached.timestamp).inSeconds}s) '
+          'for emergency report',
+        );
+        return cached;
+      }
+      return await Geolocator.getLastKnownPosition();
     } catch (e) {
       // Detail stays in the log; the caller shows actionable copy.
       debugPrint('[driver] GPS fix failed: $e');
@@ -1165,9 +1458,43 @@ class _DriverDashboardState extends State<DriverDashboard>
     }
   }
 
+  /// The bus to attach to an emergency report or SOS when [_selectedBus]
+  /// is still null - the pre-trip case, where the report buttons are
+  /// deliberately visible but [_selectedBus] has never been set (it is
+  /// only assigned inside _startTrackingFlow).
+  ///
+  /// Resolution mirrors trip start: a session choice, else the single bus
+  /// assigned to this driver, else an explicit pick (an unassigned pool is
+  /// never auto-picked - guessing wrote the wrong bus_id in the trip flow
+  /// and must not reappear here). Returns null when there is nothing to
+  /// pick from or the picker is dismissed; the caller decides whether
+  /// that REFUSES the send (issue reports: no bus = the route match finds
+  /// no students) or proceeds without a bus label (SOS: never block an
+  /// emergency).
+  Future<Bus?> _resolveBusForReport() async {
+    final remembered = _selectedBus;
+    if (remembered != null) return remembered;
+    if (!mounted) return null;
+    final buses = _availableBuses;
+    if (buses.isEmpty) return null;
+    if (!_noAssignedBus && buses.length == 1) {
+      _selectedBus = buses.first;
+      return _selectedBus;
+    }
+    final picked = await _askDriverToPickBus(buses);
+    if (picked != null) _selectedBus = picked;
+    return picked;
+  }
+
   /// Confirmation for the driver-side emergency button (parity with the
   /// student map's SOS): nothing is sent until the driver taps SEND SOS.
   void _confirmDriverSOS() {
+    // Captured while this State is demonstrably alive: RoleRouter can
+    // dispose the dashboard under an OPEN dialog (session expiry or
+    // approval re-check on resume), and ScaffoldMessenger.of(context) on
+    // the defunct element would throw inside the send - on the emergency
+    // button. The messenger is app-level and outlives any route.
+    final messenger = ScaffoldMessenger.of(context);
     showDialog(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1190,7 +1517,7 @@ class _DriverDashboardState extends State<DriverDashboard>
           ElevatedButton(
             onPressed: () {
               Navigator.pop(dialogContext);
-              unawaited(_sendDriverSOS());
+              unawaited(_sendDriverSOS(messenger));
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.red,
@@ -1208,10 +1535,10 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// Sends the driver's SOS: bus number + best GPS fix into `sos_alerts`,
   /// the exact table the admin dashboard subscribes to live, so a bus
   /// problem reaches dispatch without a phone call.
-  Future<void> _sendDriverSOS() async {
-    // Captured before the first await: the messenger is app-level and
-    // outlives any route, so the snackbars below are safe after the await.
-    final messenger = ScaffoldMessenger.of(context);
+  ///
+  /// [messenger] is captured by the confirm dialog's caller - the State
+  /// itself can be disposed under the open dialog (see _confirmDriverSOS).
+  Future<void> _sendDriverSOS(ScaffoldMessengerState messenger) async {
     final last = _lastSosAt;
     if (last != null &&
         DateTime.now().difference(last) < const Duration(seconds: 30)) {
@@ -1230,8 +1557,15 @@ class _DriverDashboardState extends State<DriverDashboard>
     // Every failure path below clears the stamp so an immediate retry works.
     _lastSosAt = DateTime.now();
 
-    // Shared best-effort fix (stream -> OS cache -> one fresh reading);
-    // the honest "no location" refusal below when all three fail.
+    // Best-effort bus attach so the admin sees WHICH bus is in trouble:
+    // a pre-trip SOS (_selectedBus still null) used to send a bare name
+    // and the live feed could not tell two drivers' emergencies apart.
+    // Never blocks the emergency - dismissing the picker just sends the
+    // SOS without the bus label.
+    final bus = _selectedBus ?? await _resolveBusForReport();
+
+    // Shared best-effort fix (fresh read first, caches as fallback); the
+    // honest "no location" refusal below when everything fails.
     final position = await _bestPosition();
     if (position == null) {
       _lastSosAt = null;
@@ -1266,7 +1600,7 @@ class _DriverDashboardState extends State<DriverDashboard>
     // non-String type made this throw a TypeError INSIDE the try, which the
     // catch then reported as "check your connection" - during an SOS.
     final name = _coerceDriverName(account.userMetadata?['name']);
-    final busNumber = _selectedBus?.busNumber;
+    final busNumber = bus?.busNumber;
     final userName = (busNumber == null || busNumber.isEmpty)
         ? name
         : 'Bus $busNumber - $name';
@@ -1313,7 +1647,31 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// Confirmation for Fuel Empty / Bus Fault (same nothing-sent-until-tap
   /// contract as the SOS dialog). [issueType] is the exact CHECK value
   /// stored in `bus_issues.issue_type`.
-  void _confirmReportIssue(String issueType) {
+  ///
+  /// The bus is resolved BEFORE the dialog: a report with bus_id NULL and
+  /// bus_number '' matches NO route on the student map (the route match
+  /// runs on those two fields), so filing one pre-trip - when
+  /// [_selectedBus] has never been set - reached zero students while the
+  /// success copy claimed they were notified.
+  Future<void> _confirmReportIssue(String issueType) async {
+    // Captured before the first await - see _confirmDriverSOS.
+    final messenger = ScaffoldMessenger.of(context);
+    final bus = await _resolveBusForReport();
+    if (!mounted) return;
+    if (bus == null) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'No bus to report against - select the bus you are driving '
+            'first, then send the report. Students only get the alert '
+            'when the report carries a bus.',
+          ),
+          backgroundColor: Colors.red,
+          duration: Duration(seconds: 5),
+        ),
+      );
+      return;
+    }
     final isFuel = issueType == 'fuel_empty';
     final title = isFuel ? 'Fuel Empty' : 'Bus Fault';
     final icon = isFuel ? Icons.local_gas_station : Icons.build;
@@ -1346,7 +1704,7 @@ class _DriverDashboardState extends State<DriverDashboard>
           ElevatedButton(
             onPressed: () {
               Navigator.pop(dialogContext);
-              unawaited(_submitBusIssue(issueType));
+              unawaited(_submitBusIssue(issueType, bus, messenger));
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.red,
@@ -1365,10 +1723,15 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// admin dashboard AND the student map screen subscribe to live (the
   /// student side notifies the device and banners the route), and confirms
   /// success on screen.
-  Future<void> _submitBusIssue(String issueType) async {
-    // Captured before the first await - outlives the route, like in
-    // _sendDriverSOS.
-    final messenger = ScaffoldMessenger.of(context);
+  ///
+  /// [bus] was resolved (and [messenger] captured) by _confirmReportIssue
+  /// before the dialog opened - see the notes there and on
+  /// _confirmDriverSOS for why neither is read from State here.
+  Future<void> _submitBusIssue(
+    String issueType,
+    Bus bus,
+    ScaffoldMessengerState messenger,
+  ) async {
     final isFuel = issueType == 'fuel_empty';
     final title = isFuel ? 'Fuel Empty' : 'Bus Fault';
 
@@ -1418,13 +1781,12 @@ class _DriverDashboardState extends State<DriverDashboard>
       return;
     }
 
-    final bus = _selectedBus;
     try {
       await _service.reportBusIssue(
         userId: account.id,
         driverName: _coerceDriverName(account.userMetadata?['name']),
-        busId: bus?.id,
-        busNumber: bus?.busNumber ?? '',
+        busId: bus.id,
+        busNumber: bus.busNumber,
         issueType: issueType,
         latitude: position.latitude,
         longitude: position.longitude,
@@ -1488,6 +1850,41 @@ class _DriverDashboardState extends State<DriverDashboard>
     );
   }
 
+  /// Back pressed at the root while a trip is live (PopScope refused the
+  /// pop). Finishing the activity there would kill the isolate without
+  /// dispose(), so the driver gets the choice: end the trip properly and
+  /// leave, or keep driving. Ending reuses [_stopTracking] - the same
+  /// close path as the End Trip button - and only exits after it ran.
+  Future<void> _confirmExitMidTrip() async {
+    final endAndExit = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('End trip and exit?'),
+        content: const Text(
+          'A trip is still being recorded. Exiting now would leave it '
+          'open until the next launch. End the trip and exit, or keep '
+          'driving?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Keep driving'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('End trip & exit'),
+          ),
+        ],
+      ),
+    );
+    if (endAndExit != true || !mounted) return;
+    await _stopTracking();
+    if (!mounted) return;
+    // _stopTracking already reported a failed close honestly (and its
+    // snapshot + dispose() retry own the recovery) - nothing to add here.
+    await SystemNavigator.pop();
+  }
+
   Future<void> _showLogoutDialog() async {
     return showDialog(
       context: context,
@@ -1527,6 +1924,22 @@ class _DriverDashboardState extends State<DriverDashboard>
                 );
 
                 try {
+                  // Stop sharing BEFORE the session dies: the GPS stream,
+                  // heartbeat and foreground service otherwise keep running
+                  // until dispose() - and any heartbeat tick in that window
+                  // writes bus_locations against a session that no longer
+                  // exists (an unauthenticated insert, counted as a write
+                  // failure on a screen that is going away).
+                  ++_trackSession; // orphan any in-flight start
+                  _locationHeartbeatTimer?.cancel();
+                  _locationHeartbeatTimer = null;
+                  final liveSub = _positionSubscription;
+                  _positionSubscription = null;
+                  await liveSub?.cancel();
+                  if (_isTracking) {
+                    _isTracking = false;
+                    await _stopForegroundService();
+                  }
                   // Close any active trip WHILE STILL AUTHENTICATED: after
                   // signOut the dispose-time retry runs unauthenticated and
                   // "Trips update" (auth.uid() = driver_id) matches zero
@@ -1600,7 +2013,18 @@ class _DriverDashboardState extends State<DriverDashboard>
     final userName = rawName is String ? rawName : 'Driver';
     final userEmail = user?.email ?? '';
 
-    return Scaffold(
+    return PopScope(
+      // Back at the root used to finish the activity with no warning: the
+      // isolate died WITHOUT dispose(), orphaning the active trip (its
+      // distance now survives via the persisted snapshot, but an explicit
+      // close is still the honest path). Block back mid-trip and offer
+      // the choice; canPop flips back to true the moment End Trip runs.
+      canPop: !_isTracking,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        _confirmExitMidTrip();
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: const Text('Driver Dashboard'),
         backgroundColor: Colors.green,
@@ -2076,6 +2500,7 @@ class _DriverDashboardState extends State<DriverDashboard>
                 ],
               ),
             ),
+      ),
     );
   }
 
