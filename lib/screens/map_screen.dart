@@ -129,14 +129,21 @@ class _MapScreenState extends State<MapScreen>
   static const Duration _staleAfter = Duration(minutes: 5);
 
   /// Newest server-stamped fix seen this session. Freshness ages rows
-  /// against THIS (server clock vs server clock) instead of DateTime.now():
-  /// `bus_locations.timestamp` is written by the database, so comparing it
-  /// to a device clock silently broke the map whenever the two disagreed -
-  /// a phone minutes ahead had `now - 2 min` drop EVERY row (and the same
-  /// cutoff filtered the realtime events out, so nothing could recover),
-  /// while a phone minutes behind kept dead buses drawn live. Monotonic: a
-  /// bad batch cannot rewind it.
+  /// against the SERVER clock instead of DateTime.now(): `bus_locations
+  /// .timestamp` is written by the database, so comparing it to a device
+  /// clock silently broke the map whenever the two disagreed - a phone
+  /// minutes ahead had `now - 2 min` drop EVERY row (and the same cutoff
+  /// filtered the realtime events out, so nothing could recover), while a
+  /// phone minutes behind kept dead buses drawn live. Monotonic: a bad
+  /// batch cannot rewind it.
   DateTime? _serverFixHorizon;
+
+  /// Device time when [_serverFixHorizon] last advanced. The pair gives the
+  /// server-device skew; [_freshnessNow] adds it to the CURRENT device time
+  /// so freshness still ages with real elapsed time. Returning the horizon
+  /// itself (the old code) froze the clock between fixes: a bus that went
+  /// silent stayed "0-5 min old" - drawn live - until the skew hit 15 min.
+  DateTime? _fixHorizonSeenAt;
 
   /// Re-ages rows and polls over REST every 30 s: the realtime feed only
   /// emits on new inserts, so without a clock nothing ages out when quiet.
@@ -1742,21 +1749,26 @@ class _MapScreenState extends State<MapScreen>
       final horizon = _serverFixHorizon;
       if (horizon == null || loc.timestamp.isAfter(horizon)) {
         _serverFixHorizon = loc.timestamp;
+        // Paired with the horizon: server time vs device time at capture.
+        _fixHorizonSeenAt = DateTime.now();
       }
     }
   }
 
-  /// Clock for freshness checks: server-relative while the newest fix is
-  /// within 15 min of this device (both clocks roughly agree, so ages are
-  /// exact); the device clock once they diverge further - the feed has been
-  /// quiet that long (no new server timestamp to advance the horizon) or
+  /// Clock for freshness checks: the device clock corrected by the measured
+  /// server-device skew while the newest fix is within 15 min of this device
+  /// (both clocks roughly agree, so ages are exact); the raw device clock
+  /// once they diverge further - the skew sample is too old to trust, or
   /// the device clock is broken. The fallback is logged by _logClockSkew.
   DateTime _freshnessNow() {
     final horizon = _serverFixHorizon;
-    if (horizon == null) return DateTime.now();
-    final drift = DateTime.now().difference(horizon);
-    if (drift.abs() > const Duration(minutes: 15)) return DateTime.now();
-    return horizon;
+    final seenAt = _fixHorizonSeenAt;
+    if (horizon == null || seenAt == null) return DateTime.now();
+    final skew = horizon.difference(seenAt);
+    if (skew.abs() > const Duration(minutes: 15)) return DateTime.now();
+    // Skew-corrected, but still FLOWING: real elapsed time keeps counting
+    // between fixes so a silent bus ages out after _staleAfter like it must.
+    return DateTime.now().add(skew);
   }
 
   /// Collapse raw feed rows to what the map shows: this route's buses only,
@@ -1810,7 +1822,8 @@ class _MapScreenState extends State<MapScreen>
   /// is already beyond [point] - a bus that left must not keep reporting a
   /// shrinking "arrives in 1 min" for a stop it will never reach again.
   /// [BusLocation.nextStopIndex] is 1-based; 0 = every stop on the route has
-  /// been served.
+  /// been served; NEGATIVE = the driver has no stop list (unknown progress) -
+  /// that is not "finished", so the bus stays eligible for every stop.
   BusLocation? _closestServingBus(PickupPoint point) {
     final stopIndex = widget.pickupPoints.indexOf(point);
     if (stopIndex < 0) return null;
@@ -1818,7 +1831,9 @@ class _MapScreenState extends State<MapScreen>
     var bestDistance = double.infinity;
     for (final loc in _busLocations) {
       if (_isStale(loc.timestamp)) continue;
-      if (loc.nextStopIndex == 0 || loc.nextStopIndex > stopIndex + 1) {
+      if (loc.nextStopIndex >= 0 &&
+          (loc.nextStopIndex == 0 ||
+              loc.nextStopIndex > stopIndex + 1)) {
         continue;
       }
       final distance = loc.distanceTo(point.latitude, point.longitude);
@@ -2235,9 +2250,35 @@ class _MapScreenState extends State<MapScreen>
         permission = await Geolocator.requestPermission();
       }
 
-      final position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-      );
+      // Bounded fresh read first, OS caches as fallback: a cold GNSS can
+      // take a minute to fix and an emergency must not sit on a spinner -
+      // an approximate pin beats no SOS. No timeout on the old call meant
+      // "Sending..." could hang indefinitely indoors.
+      Position? position;
+      try {
+        position = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high,
+          timeLimit: const Duration(seconds: 8),
+        );
+      } catch (e) {
+        debugPrint('[map] fresh SOS fix failed, trying caches: $e');
+      }
+      position ??= await Geolocator.getLastKnownPosition();
+      if (position == null) {
+        dismissLoading();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Location is unavailable - cannot send SOS with a '
+                'position. Call emergency services directly.',
+              ),
+              backgroundColor: Colors.red,
+            ),
+          );
+        }
+        return;
+      }
 
       final user = Supabase.instance.client.auth.currentUser;
       if (user == null) {
@@ -2253,7 +2294,13 @@ class _MapScreenState extends State<MapScreen>
         return;
       }
 
-      final userName = user.userMetadata?['name'] ?? 'Student';
+      // Coerced like the driver dashboard: user_metadata is dashboard-
+      // editable and may hold any JSON type - passing a non-String into the
+      // String parameter threw a TypeError INSIDE the try, reported to the
+      // user as "Failed to send SOS" during an emergency.
+      final rawName = user.userMetadata?['name'];
+      final userName =
+          rawName is String && rawName.isNotEmpty ? rawName : 'Student';
 
       await _service.sendSOSAlert(
         userId: user.id,

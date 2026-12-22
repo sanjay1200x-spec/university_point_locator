@@ -1328,9 +1328,14 @@ class _DriverDashboardState extends State<DriverDashboard>
 
   /// Records stop arrivals and works out which stop comes next.
   ///
-  /// Returns the 1-based index of the first stop not yet reached (0 = every
-  /// stop visited, or no stops loaded), which is the numbering
-  /// `map_screen._getNextStopName` decodes back into a stop name.
+  /// Returns the 1-based index of the first stop not yet reached, which is
+  /// the numbering `map_screen._getNextStopName` decodes back into a stop
+  /// name. 0 = every stop visited; -1 = unknown (no stop list loaded) -
+  /// the student map treats a NEGATIVE index as "no direction info" and
+  /// still serves the bus for every stop, while 0 excludes it everywhere.
+  /// The old code returned 0 for "no stops loaded" too, so a driver whose
+  /// stops failed to load silently suppressed every arrival alert and ETA
+  /// card on the student side for the whole trip.
   ///
   /// The counter used to bump on any fix with `speed < 1` - i.e. it counted
   /// red lights rather than pickups, capped at 10 - and `next_stop_index` was
@@ -1341,7 +1346,7 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// first-unvisited marker forward, instead of freezing the whole trip on
   /// the first stop the bus never reached.
   int _updateStopProgress(Position position) {
-    if (_tripStops.isEmpty) return 0;
+    if (_tripStops.isEmpty) return -1;
 
     // Only the FIRST unvisited stop can be reached. The old scan took the
     // globally nearest stop, so a service road passing stop #7 while stops
