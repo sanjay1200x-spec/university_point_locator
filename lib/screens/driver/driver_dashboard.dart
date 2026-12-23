@@ -64,6 +64,11 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// bus", the exact guess [_busForRoute]'s doc swears never happens.
   bool _hasUsableAssignedBus = false;
 
+  /// True when the bus list is empty AND the profiles.name read failed - the
+  /// "no bus is assigned" message is then a guess, not a fact, and is
+  /// softened instead of asserted.
+  bool _assignmentMaybeUnverified = false;
+
   /// True when a bus IS assigned to this driver but its status is not
   /// "active" - "deactivated" must not read as "no bus is assigned" (the
   /// driver would be told to ask for an assignment they already have).
@@ -280,12 +285,24 @@ class _DriverDashboardState extends State<DriverDashboard>
       // real assignment from reading as "no bus is assigned to your name".
       // Inactive rows included: "assigned but deactivated" must stay
       // distinguishable from "not assigned" (see _assignedBusInactive).
-      final profileName = await _service.getMyProfileName();
+      //
+      // A FAILED profile read is not "no profile" - the name match above is
+      // then incomplete, so the "no bus is assigned" copy below must not be
+      // asserted as fact (flagged, softened at the snackbar).
+      String? profileName;
+      var profileReadFailed = false;
+      try {
+        profileName = await _service.getMyProfileName();
+      } catch (e) {
+        debugPrint('[driver] profile-name read failed: $e');
+        profileReadFailed = true;
+      }
       final assignedBuses = await _service.getBusesForDriver(
         [driverName, ?profileName],
         activeOnly: false,
       );
       _noAssignedBus = assignedBuses.isEmpty;
+      _assignmentMaybeUnverified = assignedBuses.isEmpty && profileReadFailed;
       // An admin deactivating this driver's bus used to read exactly like
       // "no bus is assigned" - the driver was told to ask for an assignment
       // they already had. Flag it so the snackbar can say what happened.
@@ -354,8 +371,13 @@ class _DriverDashboardState extends State<DriverDashboard>
       unawaited(_reapStaleTrips());
       if (_noAssignedBus) {
         _showErrorSnackBar(
-          'No bus is assigned to your name - you will be asked to pick the '
-          'bus you are driving. Ask an administrator to assign you a bus.',
+          _assignmentMaybeUnverified
+              ? 'No bus found for your name - but your profile could not be '
+                    'read (check your connection). If an administrator assigned '
+                    'you a bus, reopen the app once online; meanwhile pick the '
+                    'bus you are driving.'
+              : 'No bus is assigned to your name - you will be asked to pick the '
+                    'bus you are driving. Ask an administrator to assign you a bus.',
         );
       } else if (_assignedBusInactive) {
         // The assignment EXISTS but was deactivated - "ask to be assigned"

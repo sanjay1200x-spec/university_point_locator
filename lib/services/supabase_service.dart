@@ -139,21 +139,17 @@ class SupabaseService {
     }
   }
 
-  /// The signed-in user's `profiles.name` - best effort, `null` on any
-  /// failure (offline, profile row not created yet). It is only ever an
-  /// EXTRA bus-assignment match key, so it must never fail the load.
+  /// The signed-in user's `profiles.name` - `null` when there is no profile
+  /// row yet (or the name is empty). A READ FAILURE is thrown, not folded
+  /// into `null`: callers match buses by this name, and "could not read it"
+  /// must not be asserted to the driver as "no bus is assigned".
   Future<String?> getMyProfileName() async {
     final uid = _client.auth.currentUser?.id;
     if (uid == null) return null;
-    try {
-      final row =
-          await _client.from('profiles').select('name').eq('id', uid).maybeSingle();
-      final name = row?['name'];
-      return name is String && name.isNotEmpty ? name : null;
-    } catch (e) {
-      debugPrint('[driver] profile-name fallback failed: $e');
-      return null;
-    }
+    final row =
+        await _client.from('profiles').select('name').eq('id', uid).maybeSingle();
+    final name = row?['name'];
+    return name is String && name.isNotEmpty ? name : null;
   }
 
   Future<List<Bus>> getAllActiveBuses() async {
