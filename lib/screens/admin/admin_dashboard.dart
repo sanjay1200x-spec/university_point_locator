@@ -5,6 +5,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:university_point_locator/screens/admin/stop_editor_screen.dart';
+import 'package:university_point_locator/utils/helpers.dart';
 
 class AdminDashboard extends StatefulWidget {
   const AdminDashboard({super.key});
@@ -391,7 +392,8 @@ class _AdminDashboardState extends State<AdminDashboard> {
   /// this used to return is not something an administrator should have to
   /// parse during an emergency.
   static String _formatDateTime(dynamic raw) {
-    final parsed = DateTime.tryParse('${raw ?? ''}');
+    // Server timestamp - normalized to UTC before the local rendering.
+    final parsed = Helpers.tryParseServerTimestamp(raw);
     if (parsed == null) return '—';
     final local = parsed.toLocal();
     final hour12 = local.hour % 12 == 0 ? 12 : local.hour % 12;
@@ -2871,7 +2873,7 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
             final busId = l['bus_id'];
             final ts = l['timestamp'];
             if (busId is! int || ts is! String) continue;
-            final parsed = DateTime.tryParse(ts);
+            final parsed = Helpers.tryParseServerTimestamp(ts);
             // First row per bus wins: the list is already newest-first.
             if (parsed != null) lastSignal.putIfAbsent(busId, () => parsed);
           }
@@ -2901,7 +2903,7 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
               : driverId is String && driverId.length >= 8
                   ? 'Driver (${driverId.substring(0, 8)})'
                   : 'Unknown driver',
-          started: startedRaw is String ? DateTime.tryParse(startedRaw) : null,
+          started: Helpers.tryParseServerTimestamp(startedRaw),
           lastSignal: busId is int ? lastSignal[busId] : null,
         );
       }).toList();

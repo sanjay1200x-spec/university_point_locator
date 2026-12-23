@@ -1,3 +1,5 @@
+import '../utils/helpers.dart';
+
 class PickupPoint {
   final int id;
   final int routeId;
@@ -36,7 +38,7 @@ class PickupPoint {
       landmark: json['landmark'] as String?,
       orderIndex: json['order_index'] as int,
       estimatedTimeFromPrevious: json['estimated_time_from_previous'] as int?,
-      createdAt: json['created_at'] != null ? DateTime.parse(json['created_at'] as String) : DateTime.now(),
+      createdAt: Helpers.tryParseServerTimestamp(json['created_at']) ?? DateTime.now(),
     );
   }
 

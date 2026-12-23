@@ -3,6 +3,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:university_point_locator/services/notification_service.dart';
 import 'package:university_point_locator/services/supabase_service.dart';
+import 'package:university_point_locator/utils/helpers.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -86,8 +87,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
         // Non-critical: the badge falls back to the default label.
         _role = 'student';
       }
-      // Supabase returns createdAt as a non-nullable ISO8601 String.
-      _memberSince = DateTime.tryParse(user.createdAt);
+      // Supabase returns createdAt as a non-nullable ISO8601 String - GoTrue
+      // usually includes the offset, but the normalizer is safe either way.
+      _memberSince = Helpers.tryParseServerTimestamp(user.createdAt);
 
       // Real favourites: this account's active stop subscriptions joined
       // against stop and route names. The old version showed three hard-coded

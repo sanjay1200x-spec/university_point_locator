@@ -1,3 +1,5 @@
+import '../utils/helpers.dart';
+
 class Profile {
   final String id;
   final String name;
@@ -22,7 +24,7 @@ class Profile {
       email: json['email'] as String?,
       role: json['role'] as String? ?? 'student',
       isApproved: json['is_approved'] as bool? ?? false,
-      createdAt: json['created_at'] != null ? DateTime.parse(json['created_at'] as String) : DateTime.now(),
+      createdAt: Helpers.tryParseServerTimestamp(json['created_at']) ?? DateTime.now(),
     );
   }
 

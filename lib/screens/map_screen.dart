@@ -20,6 +20,7 @@ import 'package:university_point_locator/services/my_stop_store.dart';
 import 'package:university_point_locator/navigation/route_follower.dart';
 import 'package:university_point_locator/navigation/route_step.dart';
 import 'package:university_point_locator/utils/bus_glide.dart';
+import 'package:university_point_locator/utils/helpers.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:share_plus/share_plus.dart';
@@ -3694,10 +3695,9 @@ class _MapScreenState extends State<MapScreen>
     final number = (row['bus_number'] as String? ?? '').trim();
     final busLabel = number.isEmpty ? 'Bus on this route' : 'Bus $number';
     DateTime? reportedAt;
-    final rawCreatedAt = row['created_at'];
-    if (rawCreatedAt is String) {
-      reportedAt = DateTime.tryParse(rawCreatedAt);
-    }
+    // Server timestamp without an offset marker - normalized to UTC (see
+    // Helpers.parseServerTimestamp).
+    reportedAt = Helpers.tryParseServerTimestamp(row['created_at']);
     // created_at is stamped by the SERVER: age it against the server-derived
     // clock (_freshnessNow), not the device clock that _formatAge uses for
     // on-device timestamps - a phone minutes off showed "just now" for an

@@ -1,3 +1,5 @@
+import '../utils/helpers.dart';
+
 class University {
   final int id;
   final String name;
@@ -17,7 +19,7 @@ class University {
       id: json['id'] as int,
       name: json['name'] as String,
       city: json['city'] as String,
-      createdAt: json['created_at'] != null ? DateTime.parse(json['created_at'] as String) : DateTime.now(),
+      createdAt: Helpers.tryParseServerTimestamp(json['created_at']) ?? DateTime.now(),
     );
   }
 

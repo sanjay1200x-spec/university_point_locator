@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import '../utils/helpers.dart';
+
 class BusLocation {
   final int id;
   final int busId;
@@ -38,9 +40,13 @@ class BusLocation {
       // clock skew, and re-stamping an unknown-age row as "now" makes a dead
       // bus look fresh forever (it would then keep rendering and firing
       // arrival alerts). Epoch 0 = maximally stale, the honest default.
-      timestamp: json['timestamp'] != null
-          ? DateTime.parse(json['timestamp'] as String)
-          : DateTime.fromMillisecondsSinceEpoch(0),
+      //
+      // parseServerTimestamp: the server sends no offset marker - parsing as
+      // local shifted every fix by the device's UTC offset (5 h in Pakistan)
+      // and hid the whole fleet behind the freshness gate.
+      timestamp:
+          Helpers.tryParseServerTimestamp(json['timestamp']) ??
+          DateTime.fromMillisecondsSinceEpoch(0),
     );
   }
 

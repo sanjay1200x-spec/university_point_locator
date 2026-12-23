@@ -1,3 +1,5 @@
+import '../utils/helpers.dart';
+
 class RouteModel {
   final int id;
   final int universityId;
@@ -20,7 +22,7 @@ class RouteModel {
       universityId: json['university_id'] as int? ?? 0,
       routeName: json['route_name'] as String,
       description: json['description'] as String?,
-      createdAt: json['created_at'] != null ? DateTime.parse(json['created_at'] as String) : DateTime.now(),
+      createdAt: Helpers.tryParseServerTimestamp(json['created_at']) ?? DateTime.now(),
     );
   }
 

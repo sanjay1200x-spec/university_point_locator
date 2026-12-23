@@ -1,3 +1,5 @@
+import '../utils/helpers.dart';
+
 class Bus {
   final int id;
   final int routeId;
@@ -31,7 +33,7 @@ class Bus {
       driverPhone: json['driver_phone'] as String?,
       capacity: json['capacity'] as int? ?? 20,
       status: json['status'] as String? ?? 'active',
-      createdAt: json['created_at'] != null ? DateTime.parse(json['created_at'] as String) : DateTime.now(),
+      createdAt: Helpers.tryParseServerTimestamp(json['created_at']) ?? DateTime.now(),
     );
   }
 

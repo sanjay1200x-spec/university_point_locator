@@ -23,6 +23,43 @@ class Helpers {
     return '${dt.day}/${dt.month}/${dt.year} ${dt.hour}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
+  /// Parses a timestamp that came from the SERVER (PostgREST rows, auth)
+  /// as UTC unless the string carries its own offset.
+  ///
+  /// PostgREST serialises `timestamptz` in the database's session timezone
+  /// (UTC here) WITHOUT an offset marker - "2026-12-23T19:54:16.861012".
+  /// `DateTime.parse` reads that as LOCAL wall time, shifting the instant
+  /// by the device's UTC offset: on a UTC+5 phone every bus position looked
+  /// five hours old, the skew was too large for the map's skew correction,
+  /// and the 5-minute freshness gate hid every bus (no icon, no alerts).
+  /// A string with 'Z' or an explicit offset already parses to UTC and is
+  /// returned unchanged.
+  static DateTime parseServerTimestamp(String value) {
+    final parsed = DateTime.parse(value);
+    if (parsed.isUtc) return parsed;
+    return DateTime.utc(
+      parsed.year,
+      parsed.month,
+      parsed.day,
+      parsed.hour,
+      parsed.minute,
+      parsed.second,
+      parsed.millisecond,
+      parsed.microsecond,
+    );
+  }
+
+  /// [parseServerTimestamp] for a dynamic, possibly-null JSON value - null
+  /// when absent, not a String, or unparseable.
+  static DateTime? tryParseServerTimestamp(Object? value) {
+    if (value is! String || value.isEmpty) return null;
+    try {
+      return parseServerTimestamp(value);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Straight-line distance in **kilometers** between two WGS84 points.
   ///
   /// Delegates to [distanceMeters] - the app's canonical great-circle

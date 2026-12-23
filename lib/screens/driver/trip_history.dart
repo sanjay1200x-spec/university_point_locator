@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:university_point_locator/utils/helpers.dart';
 
 class TripHistory extends StatefulWidget {
   const TripHistory({super.key});
@@ -100,11 +101,12 @@ class _TripHistoryState extends State<TripHistory> {
   String _calculateDuration(Map<String, dynamic> trip) {
     if (trip['start_time'] == null) return 'N/A';
     // tryParse, not parse: one malformed backend row must not throw inside
-    // build() and red-screen the whole page.
-    final start = DateTime.tryParse('${trip['start_time']}');
+    // build() and red-screen the whole page. Server timestamps carry no
+    // offset marker - Helpers normalizes them to UTC.
+    final start = Helpers.tryParseServerTimestamp(trip['start_time']);
     if (start == null) return 'N/A';
     if (trip['end_time'] != null) {
-      final end = DateTime.tryParse('${trip['end_time']}');
+      final end = Helpers.tryParseServerTimestamp(trip['end_time']);
       if (end == null) return 'N/A';
       final diff = end.difference(start);
       final hours = diff.inHours;
@@ -174,10 +176,9 @@ class _TripHistoryState extends State<TripHistory> {
                     itemCount: _trips.length,
                     itemBuilder: (context, index) {
                       final trip = _trips[index];
-                      final date = trip['start_time'] != null
-                          ? DateTime.tryParse('${trip['start_time']}')
-                              ?.toLocal()
-                          : null;
+                      final date = Helpers.tryParseServerTimestamp(
+                        trip['start_time'],
+                      )?.toLocal();
                       final distance = trip['distance_km'];
 
                       return Card(
