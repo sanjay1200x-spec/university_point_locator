@@ -572,14 +572,24 @@ class _AdminDashboardState extends State<AdminDashboard> {
       final name = '${profile['name'] ?? ''}';
       if (roleNoun == 'Driver' && name.isNotEmpty) {
         // Best effort: assignment cleanup must not fail the removal - the
-        // buses UPDATE also needs supabase_admin_buses.sql.
-        try {
-          await supabase
-              .from('buses')
-              .update({'driver_name': null})
-              .eq('driver_name', name);
-        } catch (e) {
-          debugPrint('[admin] assignment cleanup after delete failed: $e');
+        // buses UPDATE also needs supabase_admin_buses.sql. Only when the
+        // name identifies exactly ONE driver: clearing by name would
+        // unassign every bus of a second driver sharing it.
+        final sameNamed = await _countDriversNamed(name);
+        if (sameNamed != null && sameNamed <= 1) {
+          try {
+            await supabase
+                .from('buses')
+                .update({'driver_name': null})
+                .eq('driver_name', name);
+          } catch (e) {
+            debugPrint('[admin] assignment cleanup after delete failed: $e');
+          }
+        } else {
+          debugPrint(
+            '[admin] assignment cleanup skipped: $sameNamed driver(s) '
+            'named "$name" (or the probe failed)',
+          );
         }
       }
       await _refreshAll();
@@ -687,19 +697,42 @@ class _AdminDashboardState extends State<AdminDashboard> {
         throw StateError('edit profile affected no rows');
       }
       // Follow the rename onto the bus - best effort (needs the buses
-      // write policy), and never fails the profile save itself.
+      // write policy), and never fails the profile save itself. Only when
+      // the old name identifies exactly ONE driver: the bus rows are keyed
+      // by free-text name, so renaming "Ali" while another "Ali" exists
+      // would hand every one of their buses to the renamed driver (and the
+      // other Ali would be told no bus is assigned).
       final oldName = '${profile['name'] ?? ''}';
       if (isDriver && oldName.isNotEmpty && oldName != newName) {
-        try {
-          // By NAME, not via _assignedBusFor: EVERY row carrying the old
-          // name must follow the rename, or a duplicate leaves an orphaned
-          // assignment that still reads as "no bus is assigned".
-          await supabase
-              .from('buses')
-              .update({'driver_name': newName})
-              .eq('driver_name', oldName);
-        } catch (e) {
-          debugPrint('[admin] assignment follow-rename failed: $e');
+        final sameNamed = await _countDriversNamed(oldName);
+        if (sameNamed != null && sameNamed <= 1) {
+          try {
+            // By NAME, not via _assignedBusFor: EVERY row carrying the old
+            // name must follow the rename, or a duplicate leaves an orphaned
+            // assignment that still reads as "no bus is assigned".
+            await supabase
+                .from('buses')
+                .update({'driver_name': newName})
+                .eq('driver_name', oldName);
+          } catch (e) {
+            debugPrint('[admin] assignment follow-rename failed: $e');
+          }
+        } else if (mounted) {
+          // Includes the unknown case (null = probe failed): not renaming
+          // is recoverable, renaming the wrong buses is not.
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                sameNamed == null
+                    ? 'Could not check for duplicate driver names - the bus '
+                          'assignment was not renamed. Try again when online.'
+                    : '$sameNamed drivers are named "$oldName" - the bus '
+                          'assignment was not renamed. Give them unique '
+                          'names first.',
+              ),
+              backgroundColor: Colors.orange,
+            ),
+          );
         }
       }
       await _refreshAll();
@@ -967,8 +1000,11 @@ class _AdminDashboardState extends State<AdminDashboard> {
     final busNo = bus['bus_number'] ?? bus['id'] ?? '?';
     // An INACTIVE bus reads as "assigned" here but as "no bus is
     // assigned" on the driver's dashboard (it filters status = active) -
-    // label it instead of re-creating that exact confusion.
-    final inactive = bus['status'] == 'active' ? '' : ' (inactive)';
+    // label it instead of re-creating that exact confusion. NULL status
+    // means ACTIVE (nullable column, DEFAULT 'active', and the driver app
+    // reads it that way) - treating it as inactive here contradicted it.
+    final status = bus['status'] as String? ?? 'active';
+    final inactive = status == 'active' ? '' : ' (inactive)';
     return routeName == null
         ? 'Assigned: Bus $busNo$inactive'
         : 'Assigned: Bus $busNo • $routeName$inactive';
@@ -1002,11 +1038,17 @@ class _AdminDashboardState extends State<AdminDashboard> {
     // we clear the driver's previous bus (one driver drives ONE bus - a
     // stale second row would make the dashboard auto-pick whichever
     // matched first).
-    await supabase
-        .from('buses')
-        .update({'driver_name': null})
-        .eq('driver_name', driverName)
-        .neq('id', busId);
+    try {
+      await supabase
+          .from('buses')
+          .update({'driver_name': null})
+          .eq('driver_name', driverName)
+          .neq('id', busId);
+    } catch (e) {
+      // The target write already landed - a flat "could not save" would be
+      // a lie and the driver would sit on TWO buses. Reported as partial.
+      throw _PartialAssignError(e);
+    }
   }
 
   /// Clears [driverName] from every bus. An empty result IS success here:
@@ -1054,7 +1096,9 @@ class _AdminDashboardState extends State<AdminDashboard> {
     if (currentRouteId is int && routes.any((r) => r['id'] == currentRouteId)) {
       selectedRouteId = currentRouteId;
       final currentBusId = current?['id'];
-      if (currentBusId is int && current?['status'] == 'active') {
+      // NULL status = active, same as everywhere else.
+      final currentStatus = current?['status'] as String? ?? 'active';
+      if (currentBusId is int && currentStatus == 'active') {
         selectedBusId = currentBusId;
       }
     } else if (routes.first['id'] is int) {
@@ -1069,7 +1113,8 @@ class _AdminDashboardState extends State<AdminDashboard> {
             final routeBuses = buses
                 .where((b) =>
                     b['route_id'] == selectedRouteId &&
-                    b['status'] == 'active' &&
+                    // NULL status = active (see _assignmentLabel).
+                    ((b['status'] as String?) ?? 'active') == 'active' &&
                     b['id'] is int)
                 .toList();
             return AlertDialog(
@@ -1235,6 +1280,15 @@ class _AdminDashboardState extends State<AdminDashboard> {
       }
     } catch (e) {
       debugPrint('[admin] driver assignment failed: $e');
+      if (e is _PartialAssignError) {
+        // First write succeeded, cleanup failed: say exactly that instead
+        // of a flat failure that hides a half-applied assignment.
+        _showError(
+          'Assigned, but clearing the previous bus failed - the driver may '
+          'appear on two buses. Open the assignment again to fix it.',
+        );
+        return;
+      }
       _showError(
         'Could not save the assignment. Make sure supabase_admin_buses.sql '
         'has been run (it grants admin write on buses) and the bus still '
@@ -2676,9 +2730,19 @@ class _AdminDashboardState extends State<AdminDashboard> {
 }
 
 /// One row of the admin "Active Trips" detail list.
+/// A driver-assignment write where the TARGET bus update landed but clearing
+/// the driver's previous bus failed. Distinct from a plain failure: the UI
+/// must not claim "nothing was saved" (the driver now sits on two buses).
+class _PartialAssignError implements Exception {
+  _PartialAssignError(this.cause);
+  final Object cause;
+
+  @override
+  String toString() => 'Partial assignment (cleanup failed): $cause';
+}
+
 class _ActiveTripRow {
-  const _ActiveTripRow({
-    required this.id,
+  const _ActiveTripRow({    required this.id,
     required this.busLabel,
     required this.routeName,
     required this.driverLabel,
@@ -2740,7 +2804,15 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
 
   /// [silent] refreshes keep the current view up (no spinner flash) so the
   /// sheet does not flicker every 15 seconds.
+  ///
+  /// Overlapping runs are refused: a load slower than the 15 s tick would
+  /// otherwise race the next one, and the LAST finisher wins - an older
+  /// snapshot can overwrite a newer one (a trip closed elsewhere reappears
+  /// with a Close button that then says "already closed").
+  bool _loadingNow = false;
   Future<void> _load({bool silent = false}) async {
+    if (_loadingNow) return;
+    _loadingNow = true;
     if (!silent) {
       setState(() {
         _loading = true;
@@ -2850,6 +2922,8 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
         _loading = false;
         _error = 'Could not load active trips. Check your connection.';
       });
+    } finally {
+      _loadingNow = false;
     }
   }
 
@@ -2938,10 +3012,16 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
 
   String _fmtStarted(DateTime? started, DateTime now) {
     if (started == null) return 'Start time unknown';
-    final clock = _fmtClock(started);
-    final sameDay = started.year == now.year &&
-        started.month == now.month &&
-        started.day == now.day;
+    // start_time is TIMESTAMPTZ and parses as UTC - the clock, the day
+    // label and the same-day test must all use LOCAL time or the sheet
+    // says "Started 09:15" for a trip begun 14:15 here (and flips the
+    // date suffix around midnight). The elapsed "$ago" is instant-based
+    // and correct either way.
+    final local = started.toLocal();
+    final clock = _fmtClock(local);
+    final sameDay = local.year == now.year &&
+        local.month == now.month &&
+        local.day == now.day;
     final elapsed = now.difference(started);
     final String ago;
     if (elapsed.inMinutes < 1) {
@@ -2954,7 +3034,7 @@ class _ActiveTripsSheetState extends State<_ActiveTripsSheet> {
       ago = '${elapsed.inDays}d ago';
     }
     final dayLabel =
-        '${started.day.toString().padLeft(2, '0')}.${started.month.toString().padLeft(2, '0')}';
+        '${local.day.toString().padLeft(2, '0')}.${local.month.toString().padLeft(2, '0')}';
     return sameDay ? 'Started $clock • $ago' : 'Started $dayLabel $clock • $ago';
   }
 

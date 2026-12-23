@@ -61,6 +61,11 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
     } catch (e) {
       // Raw exception text stays in the log; the user gets actionable copy.
       debugPrint('[reset] password update failed: $e');
+      // Clear the flag HERE: the finally below only wraps the sign-out, so
+      // returning with _isSubmitting still true disabled both buttons
+      // permanently - this screen is the navigator's home during recovery,
+      // so the user was trapped until force-stop.
+      if (mounted) setState(() => _isSubmitting = false);
       messenger.showSnackBar(
         const SnackBar(
           content: Text(
@@ -161,10 +166,23 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
                 onPressed: _isSubmitting
                     ? null
                     : () async {
+                        // The only escape hatch from this screen: a silent
+                        // failure (offline) left the user trapped with no
+                        // explanation, so tell them what happened.
+                        final messenger = ScaffoldMessenger.of(context);
                         try {
                           await Supabase.instance.client.auth.signOut();
                         } catch (e) {
                           debugPrint('[reset] sign-out failed: $e');
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Could not sign out - check your connection '
+                                'and try again.',
+                              ),
+                              backgroundColor: Colors.red,
+                            ),
+                          );
                         }
                       },
                 child: const Text('Cancel - sign out'),

@@ -90,6 +90,12 @@ class NotificationService {
     });
   }
 
+  /// The cold-start tap is returned by getNotificationAppLaunchDetails for
+  /// the WHOLE process lifetime, so a retried init after a failure would
+  /// dispatch it a second time (and re-prompt for the OS permission). It is
+  /// consumed once.
+  bool _launchPayloadHandled = false;
+
   Future<void> _initialize() async {
     if (!_supportedPlatform) return;
     const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
@@ -131,7 +137,8 @@ class NotificationService {
       final payload = launch?.didNotificationLaunchApp == true
           ? launch?.notificationResponse?.payload
           : null;
-      if (payload != null) {
+      if (payload != null && !_launchPayloadHandled) {
+        _launchPayloadHandled = true;
         // Defer to the next frame so any screen that assigns
         // onNotificationOpened has had a chance to register.
         WidgetsBinding.instance.addPostFrameCallback((_) => _dispatchPayload(payload));

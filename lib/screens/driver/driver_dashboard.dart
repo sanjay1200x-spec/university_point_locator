@@ -56,6 +56,14 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// a pool the driver must pick from, not an assignment.
   bool _noAssignedBus = false;
 
+  /// True when at least one ACTIVE bus is assigned to this driver. The
+  /// auto-pick (single bus on the route -> no picker) may only run then:
+  /// [_availableBuses] falls back to the fleet-wide pool when the only
+  /// assignment is inactive, and [_noAssignedBus] is FALSE in that case -
+  /// so the old check let a pool bus be silently recorded as "the driver's
+  /// bus", the exact guess [_busForRoute]'s doc swears never happens.
+  bool _hasUsableAssignedBus = false;
+
   /// True when a bus IS assigned to this driver but its status is not
   /// "active" - "deactivated" must not read as "no bus is assigned" (the
   /// driver would be told to ask for an assignment they already have).
@@ -297,6 +305,7 @@ class _DriverDashboardState extends State<DriverDashboard>
           : activeAssigned;
 
       _availableBuses = driverBuses;
+      _hasUsableAssignedBus = activeAssigned.isNotEmpty;
 
       // A stale selection must not survive a reload: if the previously
       // selected route was deleted (or this retry reloaded a changed list),
@@ -325,7 +334,7 @@ class _DriverDashboardState extends State<DriverDashboard>
       // on this route" even though their bus WAS assigned. Unassigned
       // drivers keep the full list (they pick manually anyway), and an
       // emptied filter (bus's route deleted) falls back to all routes.
-      final assignedRoutes = _noAssignedBus
+      final assignedRoutes = !_hasUsableAssignedBus
           ? allRoutes
           : allRoutes
               .where((r) => _availableBuses.any((b) => b.routeId == r.id))
@@ -439,6 +448,13 @@ class _DriverDashboardState extends State<DriverDashboard>
   Future<void> _persistTrip(int tripId, double distanceKm) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      // Never clobber a NEWER trip's snapshot: trip ids are BIGSERIAL, so a
+      // higher id is a later trip. A failed close of an older trip runs late
+      // and used to overwrite the id/distance a new trip's heartbeat had
+      // just written - a process death then recovered the OLD trip and lost
+      // the new drive's real distance.
+      final stored = prefs.getInt(_kPersistTripId);
+      if (stored != null && stored > tripId) return;
       await prefs.setInt(_kPersistTripId, tripId);
       await prefs.setDouble(_kPersistTripDistance, distanceKm);
     } catch (e) {
@@ -679,9 +695,10 @@ class _DriverDashboardState extends State<DriverDashboard>
       return remembered;
     }
     // Auto-select only in the unambiguous, driver-owned case: exactly one
-    // bus assigned to their name on this route. An unassigned pool is never
-    // auto-picked, even when it happens to hold a single bus.
-    if (!_noAssignedBus && routeBuses.length == 1) {
+    // bus ASSIGNED to their name on this route. An unassigned pool - or a
+    // pool standing in for an inactive assignment - is never auto-picked,
+    // even when it happens to hold a single bus.
+    if (_hasUsableAssignedBus && routeBuses.length == 1) {
       _selectedBus = routeBuses.first;
       return _selectedBus;
     }
@@ -945,7 +962,13 @@ class _DriverDashboardState extends State<DriverDashboard>
           (Position position) {
             // mounted too: dispose cancels the subscription, but a callback
             // already queued must not call setState on a defunct State.
-            if (!_isTracking || !mounted) return;
+            //
+            // session: _stopTracking keeps this subscription alive until
+            // endTrip resolves, and a Start in that window sets _isTracking
+            // true again - without the session check this OLD listener's
+            // fixes would insert under the OLD bus, add to the NEW trip's
+            // distance and run its stop-progress skip-ahead.
+            if (session != _trackSession || !_isTracking || !mounted) return;
 
             if (_lastPosition != null) {
               double distance = Geolocator.distanceBetween(
@@ -993,7 +1016,8 @@ class _DriverDashboardState extends State<DriverDashboard>
     // The stream alone goes silent while the bus is parked; the heartbeat
     // probes for a fresh fix and pushes it every ~15-45 s so the marker
     // (and the map's 5-minute freshness window) stays alive at a stop.
-    _startLocationHeartbeat(bus);
+    // The session rides along so a superseded heartbeat stops writing.
+    _startLocationHeartbeat(bus, session);
 
     // Keep the process alive after the screen turns off, otherwise Android
     // 12+ pauses the GPS stream minutes into every real trip and students
@@ -1041,7 +1065,6 @@ class _DriverDashboardState extends State<DriverDashboard>
       _lastGoodHeading = position.heading;
     }
 
-    _lastLocationSentAt = DateTime.now();
     _service
         .updateBusLocation(
           busId: bus.id,
@@ -1059,8 +1082,12 @@ class _DriverDashboardState extends State<DriverDashboard>
           nextStopIndex: nextStopIndex,
         )
         .then<void>((_) {
-          // A good write clears the failure streak.
+          // A good write clears the failure streak - and only NOW is the
+          // send stamped: stamping before the insert settled made the
+          // heartbeat's min-gap check suppress the retry for 15-45 s after
+          // a FAILED write, contradicting "the next tick retries".
           _locationWriteFailures = 0;
+          _lastLocationSentAt = DateTime.now();
         })
         // Fire-and-forget by design: awaiting would stall the GPS
         // stream, and an unhandled rejection would surface as an
@@ -1095,12 +1122,14 @@ class _DriverDashboardState extends State<DriverDashboard>
   /// map - a dead GNSS would publish a frozen position as live for the
   /// rest of the trip and defeat the map's 5-minute staleness gate, the
   /// only defense against exactly that.
-  void _startLocationHeartbeat(Bus bus) {
+  void _startLocationHeartbeat(Bus bus, int session) {
     _locationHeartbeatTimer?.cancel();
     _locationHeartbeatTimer = Timer.periodic(const Duration(seconds: 20), (
       _,
     ) async {
-      if (!mounted || !_isTracking) return;
+      // session: the same superseded-listener guard as the GPS stream - a
+      // heartbeat armed for an old trip must not write under a new one.
+      if (!mounted || !_isTracking || session != _trackSession) return;
       // Rebuild so the trip-duration chip keeps ticking while parked: the
       // only other setState source is the GPS callback, and distanceFilter
       // delivers NOTHING until the bus moves 10 m again - a 10-minute
@@ -1156,7 +1185,7 @@ class _DriverDashboardState extends State<DriverDashboard>
           debugPrint('[driver] heartbeat GPS probe failed: $e');
         }
         // The trip may have ended (or been superseded) during the probe.
-        if (!mounted || !_isTracking) return;
+        if (!mounted || !_isTracking || session != _trackSession) return;
         if (probed == null) {
           _heartbeatGpsFailures++;
           // Two consecutive probe failures (~30-90 s with no fix): warn the
@@ -1482,7 +1511,7 @@ class _DriverDashboardState extends State<DriverDashboard>
     if (!mounted) return null;
     final buses = _availableBuses;
     if (buses.isEmpty) return null;
-    if (!_noAssignedBus && buses.length == 1) {
+    if (_hasUsableAssignedBus && buses.length == 1) {
       _selectedBus = buses.first;
       return _selectedBus;
     }

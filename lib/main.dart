@@ -195,9 +195,20 @@ class _StartupFailedScreen extends StatelessWidget {
               const Icon(Icons.cloud_off, size: 64, color: Colors.grey),
               const SizedBox(height: 16),
               const Text(
-                'Could not start: unable to reach the server.',
+                // Cause-neutral: this screen also covers storage failures
+                // and a corrupt persisted session - the old "unable to
+                // reach the server" asserted a network cause the code
+                // never checked.
+                'Could not start the app.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 16),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Check your connection and try again. If it keeps '
+                'happening, restarting the app usually helps.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: Colors.grey),
               ),
               const SizedBox(height: 16),
               ElevatedButton.icon(

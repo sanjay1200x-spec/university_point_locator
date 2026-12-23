@@ -47,6 +47,7 @@ class _UniversityListScreenState extends State<UniversityListScreen> {
     final navigator = Navigator.of(context);
     try {
       List<PickupPoint> stops;
+      var fromCache = false;
       try {
         stops = await _service.getPickupPointsForRoute(my.routeId);
         // Keep the offline snapshot current for the next dead-connection open.
@@ -61,12 +62,18 @@ class _UniversityListScreenState extends State<UniversityListScreen> {
         );
         if (cached == null || cached.points.isEmpty) rethrow;
         stops = cached.points;
+        fromCache = true;
       }
       if (!mounted) return;
       // The route may have been deleted, or this stop removed from it,
       // since the card was saved: pushing the map anyway opened a blank
       // map (no stops, no polyline, no focus) with no explanation.
-      if (stops.isEmpty || !stops.any((s) => s.id == my.stopId)) {
+      // ONLY a live answer may authorize clearing the saved stop - the
+      // cached list can be days old, and deleting a still-valid stop is
+      // exactly the wrong move while offline (the student cannot re-pick
+      // it). With cached data the map simply opens without the focus.
+      if (!fromCache &&
+          (stops.isEmpty || !stops.any((s) => s.id == my.stopId))) {
         await MyStopStore.instance.clear();
         if (!mounted) return;
         setState(() => _myStop = null);
@@ -114,19 +121,38 @@ class _UniversityListScreenState extends State<UniversityListScreen> {
 
   Future<void> _clearMyStop() async {
     final my = _myStop;
+    final messenger = ScaffoldMessenger.of(context);
     // Disarm the server-side arrival alert this stop armed when it was
     // saved - otherwise the student keeps getting notifications for a stop
-    // they just removed. Best-effort: the local card clears regardless.
+    // they just removed.
+    var disarmFailed = false;
     if (my != null) {
       try {
         await _service.unsubscribeFromStopNotifications(my.stopId);
       } catch (e) {
         debugPrint('[universities] stop alert disarm failed: $e');
+        disarmFailed = true;
       }
     }
     await MyStopStore.instance.clear();
     if (!mounted) return;
     setState(() => _myStop = null);
+    if (disarmFailed) {
+      // The card is gone locally, but the alert may still be armed on the
+      // server: saying nothing let the student believe it was fully removed
+      // while the phone kept notifying - and Profile (server truth) would
+      // still list it.
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Saved stop removed - but its arrival alert could not be turned '
+            'off. Check your connection, or turn it off from the stop on the '
+            'map.',
+          ),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
   }
 
   Widget _buildMyStopCard() {

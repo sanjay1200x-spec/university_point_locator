@@ -453,7 +453,14 @@ class _StopPointEditorState extends State<StopPointEditor> {
   }
 
   void _movePicked(LatLng point) {
-    setState(() => _picked = point);
+    setState(() {
+      _picked = point;
+      // The old readout describes the OLD pin: keeping it during the 350 ms
+      // debounce showed "On road (~12 m)" for a pin just dragged off-road -
+      // the exact number the admin trusts before saving.
+      _roadDistance = null;
+      _checkingRoad = true;
+    });
     _scheduleRoadCheck();
   }
 

@@ -23,11 +23,16 @@ class _TripHistoryState extends State<TripHistory> {
     _loadTrips();
   }
 
-  Future<void> _loadTrips() async {
-    setState(() {
-      _isLoading = true;
-      _error = null;
-    });
+  /// [silent] refreshes (pull-to-refresh) keep the list mounted: flipping
+  /// [_isLoading] swapped the body to a full-screen spinner, which unmounted
+  /// the RefreshIndicator mid-gesture and threw the scroll position away.
+  Future<void> _loadTrips({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _isLoading = true;
+        _error = null;
+      });
+    }
     try {
       final userId = supabase.auth.currentUser?.id;
       if (userId == null) {
@@ -61,12 +66,22 @@ class _TripHistoryState extends State<TripHistory> {
     } catch (e) {
       // Raw exception text goes to the log, never to the UI.
       debugPrint('[trips] load failed: $e');
-      if (mounted) {
-        setState(() {
-          _error = 'Could not load your trips. Check your connection.';
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (silent) {
+        // Keep the list that is already on screen - a failed refresh must
+        // not replace loaded history with an error page.
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not refresh trips. Check your connection.'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+        return;
       }
+      setState(() {
+        _error = 'Could not load your trips. Check your connection.';
+        _isLoading = false;
+      });
     }
   }
 
@@ -149,7 +164,7 @@ class _TripHistoryState extends State<TripHistory> {
                   ),
                 )
               : RefreshIndicator(
-                  onRefresh: _loadTrips,
+                  onRefresh: () => _loadTrips(silent: true),
                   child: ListView.builder(
                     // Pull-to-refresh must work when the list is shorter
                     // than the viewport (a driver with a few trips) - the
