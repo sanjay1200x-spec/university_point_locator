@@ -163,7 +163,10 @@ class _MapScreenState extends State<MapScreen>
 
   /// Issue ids the student closed from the banner this session. A new
   /// report's id is not in the set, so it re-arms the banner by itself.
-  final Set<int> _dismissedIssueIds = {};
+  /// STATIC for the same reason as [_announcedIssueIds]: the screen is
+  /// rebuilt on every route switch, and a per-State set re-showed a banner
+  /// the student had already dismissed after switching away and back.
+  static final Set<int> _dismissedIssueIds = {};
 
   /// Per-bus glide state between GPS fixes — the animated bus marker.
   /// Entries are created/restored in _glideFor and pruned in
@@ -364,7 +367,11 @@ class _MapScreenState extends State<MapScreen>
       _offerLocationHelp();
       return;
     }
-    _startMyLocationStream();
+    // While guiding, the stream runs at distanceFilter 0 (a stationary
+    // student must still produce fixes for arrival/reroute) - resuming with
+    // the default 10 silently downgraded it, so arriving at the destination
+    // and standing still could stop re-evaluating navigation forever.
+    _startMyLocationStream(distanceFilter: _navigating ? 0 : 10);
   }
 
   /// One dialog per session when GPS is refused: says what breaks (live bus
@@ -723,18 +730,26 @@ class _MapScreenState extends State<MapScreen>
     // close wins: on a route that loops near itself, snapping to the
     // earlier pass dragged the student backwards and then forward again
     // over the same road.
+    //
+    // Two passes on purpose: the tolerance is applied to the TRUE nearest
+    // distance, not to the running best - comparing each candidate against
+    // the last accepted one compounded the 15% (1.15^n) and could drift the
+    // join to a stop far from the actual nearest.
+    final distances = <double>[
+      for (var i = 0; i <= destinationIndex; i++)
+        distanceMeters(
+          LatLng(pos.latitude, pos.longitude),
+          LatLng(
+            widget.pickupPoints[i].latitude,
+            widget.pickupPoints[i].longitude,
+          ),
+        ),
+    ];
+    final minDistance = distances.reduce(math.min);
     var nearest = 0;
-    var nearestDistance = double.infinity;
-    for (var i = 0; i <= destinationIndex; i++) {
-      final stop = widget.pickupPoints[i];
-      final distance = distanceMeters(
-        LatLng(pos.latitude, pos.longitude),
-        LatLng(stop.latitude, stop.longitude),
-      );
-      if (distance < nearestDistance * 1.15) {
-        nearestDistance = distance;
-        nearest = i;
-      }
+    for (var i = 0; i < distances.length; i++) {
+      // <= : the LAST stop inside the window wins (see above).
+      if (distances[i] <= minDistance * 1.15) nearest = i;
     }
 
     debugPrint(
@@ -758,6 +773,9 @@ class _MapScreenState extends State<MapScreen>
     // Full fixes while calculating/guiding: a student who stops walking
     // must still produce position updates or arrival can never latch.
     _startMyLocationStream(distanceFilter: 0);
+    // Captured WITH the waypoints (the same index decides both): during the
+    // fetch the position handler may mark the next stop reached.
+    final viaNames = _viaNamesFrom(_navNextStopIndex);
 
     final route = await RouteService().fetchRoute(
       _navWaypoints(LatLng(pos.latitude, pos.longitude)),
@@ -785,7 +803,7 @@ class _MapScreenState extends State<MapScreen>
       return;
     }
 
-    _adoptNavRoute(route);
+    _adoptNavRoute(route, viaNames);
   }
 
   /// Waypoints for a (re)route: the user's position, then every stop from
@@ -807,9 +825,24 @@ class _MapScreenState extends State<MapScreen>
     return points;
   }
 
+  /// Stop names for the legs a (re)route requested from [startIndex] - the
+  /// SAME index range [_navWaypoints] turns into waypoints, captured at the
+  /// same moment. During the fetch [_navNextStopIndex] keeps advancing (the
+  /// position handler marks a stop reached within 50 m), so computing the
+  /// names at ADOPT time shifted every arrive-step label by one stop.
+  List<String> _viaNamesFrom(int startIndex) => [
+    for (
+      var i = startIndex;
+      i <= math.min(_navDestinationIndex, widget.pickupPoints.length - 1);
+      i++
+    )
+      widget.pickupPoints[i].pointName,
+  ];
+
   /// Installs a freshly fetched route as the active navigation state and
-  /// announces the first maneuver.
-  void _adoptNavRoute(RoadRoute route) {
+  /// announces the first maneuver. [viaNames] belongs to the waypoint list
+  /// this route was fetched for - see [_viaNamesFrom].
+  void _adoptNavRoute(RoadRoute route, List<String> viaNames) {
     setState(() {
       _navRouting = false;
       _navigating = true;
@@ -831,17 +864,9 @@ class _MapScreenState extends State<MapScreen>
       _spokenStepIndex = -1;
       _lastSpokenBucket = 0;
     });
-    // Via-stop names for this guidance (leg k ends at via k), captured NOW:
-    // _navNextStopIndex keeps advancing during the trip and must not shift
-    // the arrive-step <-> stop-name mapping while speaking.
-    _navViaNames = [
-      for (
-        var i = _navNextStopIndex;
-        i <= math.min(_navDestinationIndex, widget.pickupPoints.length - 1);
-        i++
-      )
-        widget.pickupPoints[i].pointName,
-    ];
+    // Via-stop names for this guidance (leg k ends at via k): captured with
+    // the waypoints, NOT from the index as it stands after the fetch.
+    _navViaNames = viaNames;
     debugPrint(
       '[nav] route adopted (${route.source}: ${route.points.length} points, '
       '${route.steps.length} steps)',
@@ -875,13 +900,15 @@ class _MapScreenState extends State<MapScreen>
     final session = _navSession;
     setState(() => _navRouting = true);
     debugPrint('[nav] off route - rerouting from the current position');
+    // Same capture as _startNavigation: the waypoints below and these names
+    // must describe the same index range.
+    final viaNames = _viaNamesFrom(_navNextStopIndex);
 
     final route = await RouteService().fetchRoute(
       _navWaypoints(LatLng(pos.latitude, pos.longitude)),
       // Same as _startNavigation: GPS-keyed, session-only cache.
       persistToDisk: false,
-    );
-    // Measure the debounce from when the ATTEMPT ENDED, not when it started:
+    );    // Measure the debounce from when the ATTEMPT ENDED, not when it started:
     // OSRM+Valhalla can burn ~14 s in timeouts, which - timed from the start
     // - nearly exhausts the flat 20 s window and would retry almost instantly.
     _lastRerouteAt = DateTime.now();
@@ -893,7 +920,7 @@ class _MapScreenState extends State<MapScreen>
       return;
     }
     _rerouteFailures = 0;
-    _adoptNavRoute(route);
+    _adoptNavRoute(route, viaNames);
   }
 
   /// Stops guidance. On [arrived] the destination is announced first.
@@ -2252,11 +2279,18 @@ class _MapScreenState extends State<MapScreen>
   }
 
   Future<void> _sendSOSAlert() async {
-    // Captured from the builder so the spinner can ALWAYS be dismissed -
-    // even if MapScreen itself is gone (a bare Navigator.pop after `await`
-    // would otherwise pop whatever route sits underneath, or leave a stuck
-    // spinner over an emergency flow).
+    // The dialog's context is captured from its builder so the spinner can
+    // ALWAYS be dismissed - even if MapScreen itself is gone (a bare
+    // Navigator.pop after `await` would otherwise pop whatever route sits
+    // underneath, or leave a stuck spinner over an emergency flow).
+    // The navigator is captured too: showDialog pushes the ROUTE
+    // synchronously but runs the builder only on the next frame, so a fast
+    // early return (permission already granted, position read fails
+    // instantly) used to find `loadingDialog == null`, pop nothing, and
+    // leave a non-dismissible, back-button-blocked spinner over the app.
+    final navigator = Navigator.of(context);
     BuildContext? loadingDialog;
+    var loadingDismissed = false;
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -2272,8 +2306,16 @@ class _MapScreenState extends State<MapScreen>
       },
     );
     void dismissLoading() {
+      if (loadingDismissed) return;
+      loadingDismissed = true;
       final ctx = loadingDialog;
-      if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+      if (ctx != null && ctx.mounted) {
+        Navigator.of(ctx).pop();
+      } else if (navigator.mounted) {
+        // Builder never ran (see above): the route is already on the
+        // navigator, so this pops the spinner itself.
+        navigator.pop();
+      }
     }
 
     try {
@@ -2407,12 +2449,14 @@ class _MapScreenState extends State<MapScreen>
 
     // Arm the approach alert too - but only if the OS will actually deliver
     // it (same gate as the Notify Me button).
+    var alertArmed = false;
     try {
       if (await NotificationService().ensurePermission()) {
         await _service.subscribeToStopNotifications(
           point.id,
           routeId: widget.route.id,
         );
+        alertArmed = true;
         if (mounted) {
           setState(() => _notificationsEnabled[point.id] = true);
         }
@@ -2428,8 +2472,15 @@ class _MapScreenState extends State<MapScreen>
     if (!mounted) return;
     messenger.showSnackBar(
       SnackBar(
-        content: Text('⭐ ${point.pointName} set as your stop'),
-        backgroundColor: Colors.green,
+        // The stop itself IS saved either way - but the doc promised an
+        // armed alert, so a failed subscribe must not get the same green
+        // "all done" copy.
+        content: Text(
+          alertArmed
+              ? '⭐ ${point.pointName} set as your stop - you will be notified when the bus approaches'
+              : '⭐ ${point.pointName} set as your stop - but the arrival alert could not be armed (check notifications)',
+        ),
+        backgroundColor: alertArmed ? Colors.green : Colors.orange,
       ),
     );
   }
