@@ -1458,32 +1458,54 @@ class _MapScreenState extends State<MapScreen>
   bool _firstBusUpdateSeen = false;
 
   /// Announces buses whose first FRESH fix just arrived (the driver started
-  /// a trip / came back online). In-app only: the tray notification rides
-  /// the student's existing per-stop alert preference, and the snackbar
-  /// always shows - a bus appearing on the map must not be silent.
+  /// a trip / came back online). The snackbar always shows - a bus appearing
+  /// on the map must not be silent - and the tray notification rides the
+  /// student's existing per-stop alert preference.
   void _announceLiveBuses() {
     final liveIds = _busLocations.map((loc) => loc.busId).toSet();
     // A bus that left the feed can be announced again if it returns.
     _announcedLiveBusIds.removeWhere((id) => !liveIds.contains(id));
     final fresh = liveIds.difference(_announcedLiveBusIds);
+    final alertsArmed = _notificationsEnabled.values.any((on) => on);
     if (!_firstBusUpdateSeen) {
       _announcedLiveBusIds.addAll(fresh);
       _firstBusUpdateSeen = true;
       // Opening the map while the bus is ALREADY running: not a transition,
-      // but not silence either - a green snackbar says the bus is live
-      // (no tray notification: it would repeat on every open). The arrival
-      // and issue alerts keep their own thresholds.
-      if (fresh.isNotEmpty && mounted) {
-        final first = _buses.where((b) => b.id == fresh.first).firstOrNull;
-        final label = (first == null || first.busNumber.isEmpty)
-            ? 'A bus is live on your route right now'
-            : 'Bus ${first.busNumber} is live on your route right now';
-        debugPrint('[map] ${fresh.length} bus(es) already live on open');
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('🚌 $label'),
-            backgroundColor: Colors.green,
-            duration: const Duration(seconds: 4),
+      // but not silence either - a green snackbar says the bus is live.
+      // A bus that started moments ago (< 2 min) gets the tray notification
+      // too, with its stable per-bus id: that is exactly the "driver tapped
+      // Start, student should be told" moment, even if the student opened
+      // the app a minute late. An old live bus stays snackbar-only - its
+      // notification would just repeat on every open.
+      if (fresh.isEmpty || !mounted) return;
+      final first = _buses.where((b) => b.id == fresh.first).firstOrNull;
+      final label = (first == null || first.busNumber.isEmpty)
+          ? 'A bus is live on your route right now'
+          : 'Bus ${first.busNumber} is live on your route right now';
+      debugPrint('[map] ${fresh.length} bus(es) already live on open');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('🚌 $label'),
+          backgroundColor: Colors.green,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+      if (!alertsArmed) return;
+      final now = _freshnessNow();
+      for (final busId in fresh) {
+        final newest = _busLocations
+            .where((loc) => loc.busId == busId)
+            .map((loc) => loc.timestamp)
+            .fold<DateTime?>(null, (a, b) => a == null || b.isAfter(a) ? b : a);
+        if (newest == null ||
+            now.difference(newest) > const Duration(minutes: 2)) {
+          continue;
+        }
+        final bus = _buses.where((b) => b.id == busId).firstOrNull;
+        unawaited(
+          NotificationService().showBusLiveNotification(
+            busId: busId,
+            busNumber: bus?.busNumber ?? '',
           ),
         );
       }
@@ -1507,7 +1529,7 @@ class _MapScreenState extends State<MapScreen>
       }
       // Tray copy only when the student wants alerts on this route (any
       // stop toggle armed) - otherwise the snackbar above is the notice.
-      if (_notificationsEnabled.values.any((on) => on)) {
+      if (alertsArmed) {
         unawaited(
           NotificationService().showBusLiveNotification(
             busId: busId,
@@ -1907,7 +1929,17 @@ class _MapScreenState extends State<MapScreen>
   /// network must not freeze the map - realtime is the optimization, this
   /// is the floor.
   Future<void> _pollBusLocations() async {
-    if (!mounted || _buses.isEmpty || _isLoading || _error != null) return;
+    if (!mounted || _isLoading) return;
+    if (_error != null) {
+      // The initial load failed and left the map dead. The old guard
+      // (`_error != null` -> return) meant the "the 30 s poll keeps trying
+      // and auto-recovers" promise in _loadBusData's failure path was never
+      // true - only a manual Retry revived it. Re-run the full load; it
+      // clears _error on success and re-arms the feeds.
+      unawaited(_loadBusData());
+      return;
+    }
+    if (_buses.isEmpty) return;
     try {
       final locations = await _service.getBusLocationsForRoute(
         widget.route.id,
