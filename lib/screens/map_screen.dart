@@ -1486,12 +1486,16 @@ class _MapScreenState extends State<MapScreen>
   bool _firstBusUpdateSeen = false;
 
   /// Announces buses whose first FRESH fix just arrived (the driver started
-  /// a trip / came back online). The snackbar always shows - a bus appearing
-  /// on the map must not be silent - and the tray notification rides the
-  /// student's existing per-stop alert preference.
+  /// a trip / came back online) - and, symmetrically, buses that dropped out
+  /// of the live set (the driver ended the trip, or the GPS died). The
+  /// snackbar always shows - a bus appearing or leaving the map must not be
+  /// silent - and the tray notification rides the student's existing
+  /// per-stop alert preference.
   void _announceLiveBuses() {
     final liveIds = _busLocations.map((loc) => loc.busId).toSet();
-    // A bus that left the feed can be announced again if it returns.
+    // Buses that were live and are not anymore, THIS update. A bus that
+    // left the feed is forgotten so it can be announced again if it returns.
+    final goneIds = _announcedLiveBusIds.difference(liveIds).toList();
     _announcedLiveBusIds.removeWhere((id) => !liveIds.contains(id));
     final fresh = liveIds.difference(_announcedLiveBusIds);
     final alertsArmed = _notificationsEnabled.values.any((on) => on);
@@ -1540,6 +1544,35 @@ class _MapScreenState extends State<MapScreen>
       return;
     }
     _announcedLiveBusIds.addAll(fresh);
+    // End-of-trip announcements: a bus that was live and is not anymore.
+    // It leaves the live set when its last fix ages past the freshness
+    // window (the driver ended the trip and the heartbeat stopped), so this
+    // is the student-side mirror of the driver's End Trip. Wording stays
+    // honest: a vanished feed can also be a dead GPS.
+    for (final busId in goneIds) {
+      final bus = _buses.where((b) => b.id == busId).firstOrNull;
+      final label = (bus == null || bus.busNumber.isEmpty)
+          ? 'A bus stopped sharing its position'
+          : 'Bus ${bus.busNumber} stopped sharing its position';
+      debugPrint('[map] bus $busId left the live set - announcing');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚌 $label'),
+            backgroundColor: Colors.orange,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      }
+      if (alertsArmed) {
+        unawaited(
+          NotificationService().showBusOfflineNotification(
+            busId: busId,
+            busNumber: bus?.busNumber ?? '',
+          ),
+        );
+      }
+    }
     for (final busId in fresh) {
       final bus = _buses.where((b) => b.id == busId).firstOrNull;
       final label = (bus == null || bus.busNumber.isEmpty)

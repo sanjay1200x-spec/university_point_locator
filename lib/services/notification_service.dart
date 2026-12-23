@@ -318,6 +318,45 @@ class NotificationService {
     }
   }
 
+  /// "The bus stopped sharing" - the end-of-trip counterpart of
+  /// [showBusLiveNotification], on the SAME notification id so it replaces
+  /// the live notice in the tray instead of stacking next to it. Wording
+  /// stays honest: a vanished feed can be an ended trip OR a dead GPS.
+  Future<void> showBusOfflineNotification({
+    required int busId,
+    required String busNumber,
+  }) async {
+    if (!_supportedPlatform) return;
+    final hasBus = busNumber.isNotEmpty;
+    final androidDetails = AndroidNotificationDetails(
+      'bus_live_alerts',
+      'Bus Started Alerts',
+      channelDescription: 'A bus started or stopped sharing its position',
+      importance: Importance.defaultImportance,
+      priority: Priority.defaultPriority,
+      icon: '@mipmap/ic_launcher',
+    );
+    const iosDetails = DarwinNotificationDetails();
+    final details = NotificationDetails(
+      android: androidDetails,
+      iOS: iosDetails,
+    );
+
+    try {
+      await _plugin.show(
+        busLiveNotificationId(busId),
+        '🚌 Bus stopped sharing',
+        hasBus
+            ? 'Bus $busNumber is no longer live - the trip may have ended.'
+            : 'A bus is no longer live - the trip may have ended.',
+        details,
+        payload: '{"live_bus":$busId}',
+      );
+    } catch (e) {
+      debugPrint('[notif] bus-offline show failed: $e');
+    }
+  }
+
   Future<void> showSOSNotification() async {
     // Same platform guard as ensurePermission/showBusArrivalNotification:
     // the unawaited calls from map_screen/driver_dashboard would otherwise
