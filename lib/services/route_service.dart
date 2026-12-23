@@ -297,7 +297,7 @@ class RouteService {
         blob.remove(oldestKey);
       }
       blob[key] = {
-        'savedAt': DateTime.now().toIso8601String(),
+        'savedAt': DateTime.now().toUtc().toIso8601String(),
         'route': _routeToJson(route),
       };
       await prefs.setString(_diskCacheKey, jsonEncode(blob));

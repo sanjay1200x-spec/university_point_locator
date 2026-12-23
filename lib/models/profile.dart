@@ -27,11 +27,16 @@ class Profile {
   }
 
   Map<String, dynamic> toJson() {
+    // Full round trip: fromJson REQUIRES id, so a toJson without it made
+    // Profile.fromJson(profile.toJson()) throw if the model is ever cached
+    // or copied. Harmless as an update payload (same values as the row).
     return {
+      'id': id,
       'name': name,
       'email': email,
       'role': role,
       'is_approved': isApproved,
+      'created_at': createdAt.toIso8601String(),
     };
   }
 

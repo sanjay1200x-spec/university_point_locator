@@ -104,7 +104,7 @@ class OfflineCache {
       await prefs.setString(
         _busKey(routeId),
         jsonEncode({
-          'savedAt': DateTime.now().toIso8601String(),
+          'savedAt': DateTime.now().toUtc().toIso8601String(),
           'locations': [for (final l in locations) l.toJson()],
         }),
       );
@@ -155,7 +155,7 @@ class OfflineCache {
       await prefs.setString(
         _busListKey(routeId),
         jsonEncode({
-          'savedAt': DateTime.now().toIso8601String(),
+          'savedAt': DateTime.now().toUtc().toIso8601String(),
           'buses': [for (final b in buses) b.toJson()],
         }),
       );
@@ -205,7 +205,7 @@ class OfflineCache {
       await prefs.setString(
         _stopKey(routeId),
         jsonEncode({
-          'savedAt': DateTime.now().toIso8601String(),
+          'savedAt': DateTime.now().toUtc().toIso8601String(),
           'points': [for (final p in points) p.toJson()],
         }),
       );

@@ -93,7 +93,11 @@ class SupabaseService {
           .from('buses')
           .select()
           .eq('route_id', routeId)
-          .eq('status', 'active')
+          // NULL status means active: the column is nullable with DEFAULT
+          // 'active' and Bus.fromJson reads `?? 'active'` - a plain eq()
+          // silently hid such a row from the map, the driver dashboard and
+          // ETA calibration at once.
+          .or('status.eq.active,status.is.null')
           .order('bus_number', ascending: true);
 
       return (response as List).map((item) => Bus.fromJson(item)).toList();
@@ -125,7 +129,7 @@ class SupabaseService {
           .select()
           .inFilter('driver_name', names);
       final response = await (activeOnly
-              ? base.eq('status', 'active')
+              ? base.or('status.eq.active,status.is.null')
               : base)
           .order('bus_number', ascending: true);
 
@@ -157,7 +161,8 @@ class SupabaseService {
       final response = await _client
           .from('buses')
           .select()
-          .eq('status', 'active')
+          // NULL status means active - see getBusesForRoute.
+          .or('status.eq.active,status.is.null')
           .order('bus_number', ascending: true);
 
       return (response as List).map((item) => Bus.fromJson(item)).toList();
@@ -283,6 +288,32 @@ class SupabaseService {
           latestLocations[busId] = loc;
         }
       }
+
+      // The 500-row window is SHARED by every bus on the route: one chatty
+      // bus can push a quiet bus's last fix out of it entirely, blanking that
+      // marker although a position exists. Fetch the missing ones
+      // individually (usually none) - a failure here only leaves out the bus
+      // that was already missing, so it must not fail the whole read.
+      final missing = busIds
+          .where((id) => !latestLocations.containsKey(id))
+          .take(10)
+          .toList();
+      await Future.wait(
+        missing.map((busId) async {
+          try {
+            final row = await _client
+                .from('bus_locations')
+                .select()
+                .eq('bus_id', busId)
+                .order('timestamp', ascending: false)
+                .limit(1)
+                .maybeSingle();
+            if (row != null) latestLocations[busId] = row;
+          } catch (e) {
+            debugPrint('[bus] last-fix fallback failed for bus $busId: $e');
+          }
+        }),
+      );
 
       return latestLocations.values
           .map((item) => BusLocation.fromJson(item))
@@ -689,27 +720,49 @@ class SupabaseService {
     required List<Bus> buses,
   }) async {
     if (buses.isEmpty) return const [];
-    final rows = await _client
+    final busIds = buses.map((b) => b.id).toList();
+    final busNumbers = buses
+        .map((b) => b.busNumber.trim())
+        .where((n) => n.isNotEmpty)
+        .toSet()
+        .toList();
+
+    // Match SERVER-SIDE. The old code took the 50 newest active rows
+    // project-wide and filtered them here - once 50 unresolved reports
+    // existed across the fleet, an active report for THIS route silently
+    // vanished from the banner and its tray notification. Same two keys as
+    // before: the FK id, and the bus_number snapshot (bus deleted after the
+    // report -> bus_id NULL, the snapshot is all that remains).
+    final byId = await _client
         .from('bus_issues')
         .select()
         .eq('status', 'active')
+        .inFilter('bus_id', busIds)
         .order('created_at', ascending: false)
         .limit(50);
+    final byNumber = busNumbers.isEmpty
+        ? const []
+        : await _client
+              .from('bus_issues')
+              .select()
+              .eq('status', 'active')
+              .inFilter('bus_number', busNumbers)
+              .order('created_at', ascending: false)
+              .limit(50);
 
-    final busIds = <int>{};
-    final busNumbers = <String>{};
-    for (final bus in buses) {
-      busIds.add(bus.id);
-      busNumbers.add(bus.busNumber.trim().toLowerCase());
+    // A row can match both keys (bus_id set AND the snapshot equal): merge
+    // by primary key so the banner never lists the same report twice.
+    final seen = <int>{};
+    final merged = <Map<String, dynamic>>[];
+    for (final row in [...byId, ...byNumber].whereType<Map<String, dynamic>>()) {
+      final id = (row['id'] as num?)?.toInt();
+      if (id != null && !seen.add(id)) continue;
+      merged.add(row);
     }
-
-    return (rows as List).whereType<Map<String, dynamic>>().where((row) {
-      final id = (row['bus_id'] as num?)?.toInt();
-      final number =
-          (row['bus_number'] as String? ?? '').trim().toLowerCase();
-      return (id != null && busIds.contains(id)) ||
-          (number.isNotEmpty && busNumbers.contains(number));
-    }).toList();
+    // Newest first, like each query: the banner shows the latest first.
+    merged.sort((a, b) => ((b['created_at'] as String?) ?? '')
+        .compareTo((a['created_at'] as String?) ?? ''));
+    return merged;
   }
 
   /// Realtime channel for `bus_issues`, mirroring the admin dashboard's
